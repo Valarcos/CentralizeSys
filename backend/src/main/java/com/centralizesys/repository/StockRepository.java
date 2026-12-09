@@ -49,6 +49,7 @@ public class StockRepository {
             FROM stock_por_ubicacion s
             JOIN ubicaciones u ON s.ubicacion_id = u.id
             WHERE s.producto_id = :productoId
+            ORDER BY s.ubicacion_id ASC
         """;
         return namedJdbcTemplate.query(sql, new MapSqlParameterSource(PRODUCTO_ID, productId), stockMapper);
     }

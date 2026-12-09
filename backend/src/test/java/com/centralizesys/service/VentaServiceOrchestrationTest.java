@@ -90,7 +90,7 @@ class VentaServiceOrchestrationTest {
         // Arrange
         Product p = Product.builder().codigo("C").descripcion("Code").precioCosto(50.0).precioMayorista(50.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
         when(ventaRepository.saveVenta(any(Venta.class))).thenReturn(500L); // Mock generated ID
 
         VentaRequest.ItemRequest item = new VentaRequest.ItemRequest();
@@ -123,7 +123,7 @@ class VentaServiceOrchestrationTest {
         // Arrange
         Product p = Product.builder().codigo("C").descripcion("Code").precioCosto(50.0).precioMayorista(50.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
         when(ventaRepository.saveVenta(any())).thenReturn(500L);
 
         VentaRequest.ItemRequest item = new VentaRequest.ItemRequest();
@@ -145,7 +145,7 @@ class VentaServiceOrchestrationTest {
         // Arrange
         Product p = Product.builder().codigo("C").descripcion("Code").precioCosto(50.0).precioMayorista(50.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
         when(ventaRepository.saveVenta(any())).thenReturn(500L);
 
         VentaRequest.ItemRequest item = new VentaRequest.ItemRequest();
@@ -174,7 +174,7 @@ class VentaServiceOrchestrationTest {
         // Arrange
         Product p = Product.builder().codigo("C").descripcion("Code").precioCosto(50.0).precioMayorista(50.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
         when(ventaRepository.saveVenta(any())).thenReturn(500L);
         when(ventaRepository.findVendedorNombre(any())).thenReturn("Admin Test");
 
@@ -223,7 +223,7 @@ class VentaServiceOrchestrationTest {
         // Arrange
         Product p = Product.builder().codigo("C").descripcion("Code").precioCosto(50.0).precioMayorista(50.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
         when(ventaRepository.saveVenta(any())).thenReturn(500L);
         when(ventaRepository.findVendedorNombre(any())).thenReturn("Admin Test");
 
@@ -263,7 +263,7 @@ class VentaServiceOrchestrationTest {
         // Arrange
         Product p = Product.builder().codigo("C").descripcion("Code").precioCosto(50.0).precioMayorista(50.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
         when(ventaRepository.saveVenta(any())).thenReturn(500L);
         when(ventaRepository.findVendedorNombre(any())).thenReturn("Admin Test");
         when(stockRepository.findByProductId(1L)).thenReturn(
@@ -322,7 +322,7 @@ class VentaServiceOrchestrationTest {
         ventaService.cobrarCheque(chequeId, metodoPagoId, authenticatedUserId);
 
         // Then: the cheque status must be updated atomically to COBRADO with the new pago ID
-        verify(alertaChequeRepository).updateEstadoAndPagoVentaIdAtomic(eq(chequeId), eq("COBRADO"), eq(999L), eq("PENDIENTE"));
+        verify(alertaChequeRepository).updateEstadoAndPagoVentaIdAtomic(chequeId, "COBRADO", 999L, "PENDIENTE");
         verify(auditoriaService).registrarAccion(eq(authenticatedUserId), eq("COBRO_CHEQUE"), anyString());
     }
 
@@ -345,7 +345,7 @@ class VentaServiceOrchestrationTest {
         ventaService.cancelarCobroCheque(chequeId, authenticatedUserId);
 
         // Then: the payment must be annulled and the cheque returned to PENDIENTE state
-        verify(ventaRepository).anularPagoVentaById(eq(999L));
+        verify(ventaRepository).anularPagoVentaById(999L);
         verify(alertaChequeRepository).updateEstadoAndPagoVentaIdAtomic(eq(chequeId), eq("PENDIENTE"), isNull(), eq("COBRADO"));
         verify(auditoriaService).registrarAccion(eq(authenticatedUserId), eq("CANCELACION_COBRO_CHEQUE"), anyString());
     }
@@ -358,7 +358,7 @@ class VentaServiceOrchestrationTest {
         // Arrange
         Product p = Product.builder().codigo("C").descripcion("Code").precioCosto(50.0).precioMayorista(50.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
 
         VentaRequest.ItemRequest item = new VentaRequest.ItemRequest();
         item.setProductoId(1L);
@@ -395,7 +395,7 @@ class VentaServiceOrchestrationTest {
 
         Product p = Product.builder().codigo("C").descripcion("Code").precioCosto(50.0).precioMayorista(50.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
 
         VentaRequest.ItemRequest item = new VentaRequest.ItemRequest();
         item.setProductoId(1L);
@@ -425,7 +425,7 @@ class VentaServiceOrchestrationTest {
 
         Product p = Product.builder().codigo("C").descripcion("Code").precioCosto(50.0).precioMayorista(50.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
 
         VentaRequest.ItemRequest item = new VentaRequest.ItemRequest();
         item.setProductoId(1L);
@@ -467,7 +467,7 @@ class VentaServiceOrchestrationTest {
         // Mock product to avoid finalTotal < totalAbonado rule
         Product p = Product.builder().codigo("C").descripcion("Code").precioCosto(50.0).precioMayorista(100.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
 
         VentaRequest.ItemRequest item = new VentaRequest.ItemRequest();
         item.setProductoId(1L);
@@ -808,7 +808,7 @@ class VentaServiceOrchestrationTest {
         ventaService.cancelarCobroCheque(chequeId, authenticatedUserId);
 
         // Assert: payment must be voided, cheque returns to PENDIENTE, but debt is NOT increased because the cheque remains in portfolio
-        verify(deudoresRepository).updatePagoAnulado(eq(999L));
+        verify(deudoresRepository).updatePagoAnulado(999L);
         verify(deudoresRepository, never()).addDeudaAtomic(anyLong(), anyDouble(), anyDouble());
         verify(alertaChequeRepository).updateEstadoAndPagoDeudaIdAtomic(eq(chequeId), eq("PENDIENTE"), isNull(), eq("COBRADO"));
         verify(auditoriaService).registrarAccion(eq(authenticatedUserId), eq("CANCELACION_COBRO_CHEQUE_DEUDA"), anyString());
@@ -842,7 +842,7 @@ class VentaServiceOrchestrationTest {
         ventaService.anularCheque(chequeId, authenticatedUserId);
 
         // Assert: debt must be restored to open account and cheque set to ANULADA
-        verify(deudoresRepository).addDeudaAtomic(eq(300L), eq(500.0), eq(1000.0));
+        verify(deudoresRepository).addDeudaAtomic(300L, 500.0, 1000.0);
         verify(alertaChequeRepository).updateEstadoAndPagoVentaIdAtomic(eq(chequeId), eq("ANULADA"), isNull(), eq("PENDIENTE"));
         verify(auditoriaService).registrarAccion(eq(authenticatedUserId), eq("ANULAR_CHEQUE"), contains("eliminación lógica"));
     }
@@ -967,7 +967,7 @@ class VentaServiceOrchestrationTest {
         product.setActivo(true);
         product.setPrecioMinorista(100.0);
         product.setPrecioCosto(50.0);
-        when(productRepository.findByIdIncludingInactive(10L)).thenReturn(Optional.of(product));
+        when(productRepository.findAllByIdIncludingInactive(List.of(10L))).thenReturn(List.of(product));
 
         com.centralizesys.model.client.Cliente cliente = new com.centralizesys.model.client.Cliente();
         cliente.setId(3L);
@@ -1031,7 +1031,7 @@ class VentaServiceOrchestrationTest {
 
         Product p = Product.builder().codigo("P1").descripcion("Producto").precioCosto(50.0).precioMayorista(100.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
 
         VentaRequest.ItemRequest item = new VentaRequest.ItemRequest();
         item.setProductoId(1L);
@@ -1078,7 +1078,7 @@ class VentaServiceOrchestrationTest {
 
         Product p = Product.builder().codigo("P1").descripcion("Producto").precioCosto(50.0).precioMayorista(100.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
 
         VentaRequest.ItemRequest item = new VentaRequest.ItemRequest();
         item.setProductoId(1L);
@@ -1476,7 +1476,7 @@ class VentaServiceOrchestrationTest {
 
         Product p = Product.builder().codigo("P1").descripcion("Producto").precioCosto(50.0).precioMayorista(200.0).precioMinorista(200.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
 
         VentaRequest.ItemRequest item = new VentaRequest.ItemRequest();
         item.setProductoId(1L);
@@ -1530,7 +1530,7 @@ class VentaServiceOrchestrationTest {
 
         Product p = Product.builder().codigo("P1").descripcion("Producto").precioCosto(50.0).precioMayorista(100.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
 
         VentaRequest.ItemRequest item = new VentaRequest.ItemRequest();
         item.setProductoId(1L);
@@ -1576,5 +1576,392 @@ class VentaServiceOrchestrationTest {
         });
 
         assertTrue(ex.getMessage().contains("Un pedido pendiente no puede ser anónimo"));
+    }
+
+    // --- HOTFIX: pending-sale save hardening (lock-first, optimistic version, net stock delta) ---
+
+    private Venta buildPendingSale(Long id, Integer version) {
+        Venta pendingSale = new Venta();
+        pendingSale.setId(id);
+        pendingSale.setEstado("PENDIENTE");
+        pendingSale.setTipoVenta("MINORISTA");
+        pendingSale.setClienteId(7L);
+        pendingSale.setClienteNombre("John");
+        pendingSale.setVersion(version);
+        return pendingSale;
+    }
+
+    private Product buildProduct(Long id) {
+        Product p = Product.builder().codigo("C" + id).descripcion("Code " + id)
+                .precioCosto(50.0).precioMayorista(100.0).precioMinorista(100.0).build();
+        p.setId(id);
+        return p;
+    }
+
+    private VentaRequest.ItemRequest buildItem(Long productoId, Long cantidad) {
+        VentaRequest.ItemRequest item = new VentaRequest.ItemRequest();
+        item.setProductoId(productoId);
+        item.setCantidad(cantidad);
+        return item;
+    }
+
+    private DetalleVenta buildOldDetail(Long productoId, Long cantidad) {
+        DetalleVenta d = new DetalleVenta();
+        d.setProductoId(productoId);
+        d.setCantidad(cantidad);
+        return d;
+    }
+
+    @Test
+    @DisplayName("modificarCarrito: unchanged quantities execute zero stock mutations yet persist sub-item discounts, globals, tipoVenta and pagos")
+    void modificarCarrito_UnchangedQuantities_NoStockMutation_PersistsPricingData() {
+        when(ventaRepository.findById(99L)).thenReturn(Optional.of(buildPendingSale(99L, 3)));
+        when(ventaRepository.findDetallesByVentaId(99L)).thenReturn(List.of(buildOldDetail(1L, 5L)));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(buildProduct(1L)));
+
+        // 5 units split into 4 perfect + 1 flawed (net stock delta == 0)
+        VentaRequest.ItemRequest perfect = buildItem(1L, 4L);
+        VentaRequest.ItemRequest flawed = buildItem(1L, 1L);
+        flawed.setValorDescuento(20.0);
+        flawed.setRazonDescuento("Fallado");
+
+        VentaRequest.PagoRequest pago = new VentaRequest.PagoRequest();
+        pago.setMetodoPagoId(1L);
+        pago.setMonto(100.0);
+
+        VentaRequest request = new VentaRequest();
+        request.setVersion(3);
+        request.setItems(List.of(perfect, flawed));
+        request.setTipoVenta(TipoVenta.MAYORISTA);
+        request.setDescuentoGlobal(10.0);
+        request.setRecargoGlobal(5.0);
+        request.setPagos(List.of(pago));
+
+        ventaService.modificarCarrito(99L, request, 1L);
+
+        // 4 * 100 + 1 * 80 = 480; 480 - 10 + 5 = 475
+        verify(ventaRepository).updatePendingSaleHeader(99L, 475.0, 10.0, 5.0, 0.0, 7L, "John", "MAYORISTA");
+        verify(ventaRepository).savePagoUnico(99L, 1L, 100.0, 1L);
+
+        org.mockito.ArgumentCaptor<List<DetalleVenta>> captor = org.mockito.ArgumentCaptor.forClass(List.class);
+        verify(ventaRepository).saveDetalles(captor.capture());
+        List<DetalleVenta> saved = captor.getValue();
+        assertEquals(2, saved.size());
+        assertEquals(0.0, saved.get(0).getDescuentoValor());
+        assertEquals(20.0, saved.get(1).getDescuentoValor());
+        assertEquals("Fallado", saved.get(1).getRazonDescuento());
+
+        verify(stockRepository, never()).addStock(anyLong(), anyLong(), anyLong());
+        verify(stockRepository, never()).subtractStock(anyLong(), anyLong(), anyLong());
+        verifyNoInteractions(stockRepository);
+    }
+
+    @Test
+    @DisplayName("modificarCarrito: applies exact net stock deltas in ascending productoId order")
+    void modificarCarrito_AppliesNetDeltasInAscendingProductOrder() {
+        when(ventaRepository.findById(99L)).thenReturn(Optional.of(buildPendingSale(99L, 0)));
+        when(ventaRepository.findDetallesByVentaId(99L))
+                .thenReturn(List.of(buildOldDetail(3L, 2L), buildOldDetail(1L, 1L)));
+        when(productRepository.findAllByIdIncludingInactive(anyList()))
+                .thenReturn(List.of(buildProduct(3L), buildProduct(1L), buildProduct(2L)));
+
+        com.centralizesys.model.product.StockLocation loc1 = new com.centralizesys.model.product.StockLocation(1L, 1L, 5L, "Dep", 10L);
+        com.centralizesys.model.product.StockLocation loc2 = new com.centralizesys.model.product.StockLocation(2L, 2L, 5L, "Dep", 10L);
+        com.centralizesys.model.product.StockLocation loc3 = new com.centralizesys.model.product.StockLocation(3L, 3L, 6L, "Dep", 10L);
+        when(stockRepository.findByProductId(1L)).thenReturn(List.of(loc1));
+        when(stockRepository.findByProductId(2L)).thenReturn(List.of(loc2));
+        when(stockRepository.findByProductId(3L)).thenReturn(List.of(loc3));
+
+        // Request order is deliberately NOT ascending: p3 (2 -> 1 : -1), p1 (1 -> 4 : +3), p2 (0 -> 2 : +2)
+        VentaRequest request = new VentaRequest();
+        request.setItems(List.of(buildItem(3L, 1L), buildItem(1L, 4L), buildItem(2L, 2L)));
+
+        ventaService.modificarCarrito(99L, request, 1L);
+
+        org.mockito.InOrder inOrder = inOrder(stockRepository);
+        inOrder.verify(stockRepository).subtractStock(5L, 1L, 3L);
+        inOrder.verify(stockRepository).subtractStock(5L, 2L, 2L);
+        inOrder.verify(stockRepository).addStock(3L, 6L, 1L);
+        verify(stockRepository, times(2)).subtractStock(anyLong(), anyLong(), anyLong());
+        verify(stockRepository, times(1)).addStock(anyLong(), anyLong(), anyLong());
+    }
+
+    @Test
+    @DisplayName("modificarCarrito: returns stock to the first system location when product has no stock rows and fails fast without any location")
+    void modificarCarrito_ReturnsStockToSystemLocation_OrFailsFast() {
+        when(ventaRepository.findById(99L)).thenReturn(Optional.of(buildPendingSale(99L, 0)));
+        when(ventaRepository.findDetallesByVentaId(99L)).thenReturn(List.of(buildOldDetail(1L, 3L)));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(buildProduct(1L)));
+        when(stockRepository.findByProductId(1L)).thenReturn(List.of());
+        when(stockRepository.findAllLocations())
+                .thenReturn(List.of(new com.centralizesys.model.product.Location(8L, "1")))
+                .thenReturn(List.of());
+
+        VentaRequest firstRequest = new VentaRequest();
+        firstRequest.setItems(List.of(buildItem(1L, 1L))); // delta = -2
+
+        ventaService.modificarCarrito(99L, firstRequest, 1L);
+        verify(stockRepository).addStock(1L, 8L, 2L);
+
+        // modificarCarrito mutates the request (resolved client), so the retry uses a fresh one
+        VentaRequest secondRequest = new VentaRequest();
+        secondRequest.setItems(List.of(buildItem(1L, 1L)));
+
+        BusinessRuleException ex = assertThrows(BusinessRuleException.class,
+                () -> ventaService.modificarCarrito(99L, secondRequest, 1L));
+        assertEquals(Constants.ERR_NO_STOCK_LOCATIONS, ex.getMessage());
+    }
+
+    @Test
+    @DisplayName("modificarCarrito: rejects stale or explicit-null version without mutating clientes, stock or detalles")
+    void modificarCarrito_RejectsStaleOrNullVersion_WithoutMutation() {
+        when(ventaRepository.findById(99L)).thenReturn(Optional.of(buildPendingSale(99L, 3)));
+
+        for (Integer badVersion : new Integer[]{2, null}) {
+            VentaRequest request = new VentaRequest();
+            request.setVersion(badVersion);
+            request.setClienteNombre("Brand New Client"); // would insert into clientes if resolved before the guard
+            request.setItems(List.of(buildItem(1L, 1L)));
+
+            BusinessRuleException ex = assertThrows(BusinessRuleException.class,
+                    () -> ventaService.modificarCarrito(99L, request, 1L));
+            assertEquals(Constants.ERR_CARRITO_MODIFICADO, ex.getMessage());
+        }
+
+        verifyNoInteractions(clienteRepository, stockRepository, productRepository);
+        verify(ventaRepository, never()).marcarDetallesComoAnulados(anyLong());
+        verify(ventaRepository, never()).saveDetalles(any());
+        verify(ventaRepository, never()).updatePendingSaleHeader(anyLong(), anyDouble(), anyDouble(), anyDouble(), anyDouble(), any(), any(), anyString());
+    }
+
+    @Test
+    @DisplayName("modificarCarrito: acquires the row lock before touching clientes and aborts without it")
+    void modificarCarrito_LockFailure_DoesNotCreateClient() {
+        when(ventaRepository.lockVentaForUpdate(99L, "PENDIENTE")).thenReturn(false);
+
+        VentaRequest request = new VentaRequest();
+        request.setClienteNombre("Brand New Client");
+        request.setItems(List.of(buildItem(1L, 1L)));
+
+        assertThrows(BusinessRuleException.class, () -> ventaService.modificarCarrito(99L, request, 1L));
+
+        verifyNoInteractions(clienteRepository, stockRepository);
+        verify(ventaRepository, never()).findById(anyLong());
+    }
+
+    @Test
+    @DisplayName("modificarCarrito: new client name is created only after lock and version guard pass")
+    void modificarCarrito_CreatesNewClient_OnlyAfterLockAndVersionGuard() {
+        when(ventaRepository.findById(99L)).thenReturn(Optional.of(buildPendingSale(99L, 0)));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(buildProduct(1L)));
+        when(clienteRepository.findByNombre("Brand New Client")).thenReturn(Optional.empty());
+        com.centralizesys.model.client.Cliente saved = new com.centralizesys.model.client.Cliente();
+        saved.setId(55L);
+        when(clienteRepository.save(any(com.centralizesys.model.client.Cliente.class), eq(1L))).thenReturn(saved);
+
+        VentaRequest request = new VentaRequest();
+        request.setClienteNombre("Brand New Client");
+        request.setItems(List.of(buildItem(1L, 1L)));
+
+        ventaService.modificarCarrito(99L, request, 1L);
+
+        org.mockito.InOrder inOrder = inOrder(ventaRepository, clienteRepository);
+        inOrder.verify(ventaRepository).lockVentaForUpdate(99L, "PENDIENTE");
+        inOrder.verify(clienteRepository).save(any(com.centralizesys.model.client.Cliente.class), eq(1L));
+        verify(ventaRepository).updatePendingSaleHeader(99L, 100.0, 0.0, 0.0, 0.0, 55L, "Brand New Client", "MINORISTA");
+    }
+
+    @Test
+    @DisplayName("modificarCarrito: caches system fallback location across multiple stockless products with negative deltas")
+    void modificarCarrito_CachesFallbackLocation_AcrossMultipleStocklessReturns() {
+        when(ventaRepository.findById(99L)).thenReturn(Optional.of(buildPendingSale(99L, 0)));
+        when(ventaRepository.findDetallesByVentaId(99L))
+                .thenReturn(List.of(buildOldDetail(2L, 3L), buildOldDetail(1L, 4L), buildOldDetail(3L, 1L)));
+        when(productRepository.findAllByIdIncludingInactive(anyList()))
+                .thenReturn(List.of(buildProduct(3L)));
+        when(stockRepository.findByProductId(1L)).thenReturn(List.of());
+        when(stockRepository.findByProductId(2L)).thenReturn(List.of());
+        when(stockRepository.findAllLocations())
+                .thenReturn(List.of(new com.centralizesys.model.product.Location(8L, "1")));
+
+        // Keep p3 unchanged (delta = 0) while removing p1 (-4) and p2 (-3), both with no stock rows
+        VentaRequest request = new VentaRequest();
+        request.setItems(List.of(buildItem(3L, 1L)));
+
+        ventaService.modificarCarrito(99L, request, 1L);
+
+        org.mockito.InOrder inOrder = inOrder(stockRepository);
+        inOrder.verify(stockRepository).addStock(1L, 8L, 4L);
+        inOrder.verify(stockRepository).addStock(2L, 8L, 3L);
+        verify(stockRepository, times(1)).findAllLocations();
+        verify(stockRepository, never()).subtractStock(anyLong(), anyLong(), anyLong());
+    }
+
+    @Test
+    @DisplayName("modificarCarrito: rejects non-PENDIENTE sale even if row lock succeeds without mutating detalles or stock")
+    void modificarCarrito_RejectsNonPendingSale_WithoutMutation() {
+        Venta activeSale = buildPendingSale(99L, 0);
+        activeSale.setEstado("ACTIVA");
+        when(ventaRepository.findById(99L)).thenReturn(Optional.of(activeSale));
+
+        VentaRequest request = new VentaRequest();
+        request.setVersion(0);
+        request.setItems(List.of(buildItem(1L, 1L)));
+
+        BusinessRuleException ex = assertThrows(BusinessRuleException.class,
+                () -> ventaService.modificarCarrito(99L, request, 1L));
+        assertTrue(ex.getMessage().contains("estado PENDIENTE"));
+
+        verifyNoInteractions(clienteRepository, stockRepository, productRepository);
+        verify(ventaRepository, never()).marcarDetallesComoAnulados(anyLong());
+        verify(ventaRepository, never()).saveDetalles(any());
+    }
+
+    @Test
+    @DisplayName("modificarCarrito: rejects anonymous client swap (999L / Consumidor Final) without mutating detalles or stock")
+    void modificarCarrito_RejectsAnonymousClientSwap() {
+        when(ventaRepository.findById(99L)).thenReturn(Optional.of(buildPendingSale(99L, 0)));
+
+        for (String badName : new String[]{"Consumidor Final", "   "}) {
+            VentaRequest request = new VentaRequest();
+            request.setVersion(0);
+            request.setClienteId(999L);
+            request.setClienteNombre(badName);
+            request.setItems(List.of(buildItem(1L, 1L)));
+
+            BusinessRuleException ex = assertThrows(BusinessRuleException.class,
+                    () -> ventaService.modificarCarrito(99L, request, 1L));
+            assertTrue(ex.getMessage().contains("no puede ser anónimo"));
+        }
+
+        verifyNoInteractions(stockRepository, productRepository);
+        verify(ventaRepository, never()).marcarDetallesComoAnulados(anyLong());
+    }
+
+    @Test
+    @DisplayName("modificarCarrito: blocks client swap when active SALDO payment exists (anti-theft ledger guard)")
+    void modificarCarrito_BlocksClientSwap_WhenSaldoPaymentActive() {
+        when(ventaRepository.findById(99L)).thenReturn(Optional.of(buildPendingSale(99L, 0)));
+
+        com.centralizesys.model.client.Cliente otherClient = new com.centralizesys.model.client.Cliente();
+        otherClient.setId(20L);
+        otherClient.setNombre("Otro Cliente");
+        otherClient.setActivo(true);
+        when(clienteRepository.findById(20L)).thenReturn(Optional.of(otherClient));
+
+        PagoVenta saldoPago = new PagoVenta();
+        saldoPago.setId(501L);
+        saldoPago.setMetodoPagoId(99L); // Matches @BeforeEach saldoMethod
+        saldoPago.setMonto(40.0);
+        when(ventaRepository.findPagosActivosByVentaId(99L)).thenReturn(List.of(saldoPago));
+
+        VentaRequest request = new VentaRequest();
+        request.setVersion(0);
+        request.setClienteId(20L);
+        request.setClienteNombre("Otro Cliente");
+        request.setItems(List.of(buildItem(1L, 1L)));
+
+        BusinessRuleException ex = assertThrows(BusinessRuleException.class,
+                () -> ventaService.modificarCarrito(99L, request, 1L));
+        assertTrue(ex.getMessage().contains("Saldo a Favor"));
+
+        verifyNoInteractions(stockRepository, productRepository);
+        verify(ventaRepository, never()).marcarDetallesComoAnulados(anyLong());
+    }
+
+    @Test
+    @DisplayName("modificarCarrito: rejects NaN, Infinity, negative or exceeding global discount/surcharge without mutating detalles")
+    void modificarCarrito_RejectsInvalidGlobalAdjustments_WithoutMutation() {
+        when(ventaRepository.findById(99L)).thenReturn(Optional.of(buildPendingSale(99L, 0)));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(buildProduct(1L)));
+
+        double[] badDiscounts = {Double.NaN, Double.POSITIVE_INFINITY, -1.0, 150.0};
+        for (double badDiscount : badDiscounts) {
+            VentaRequest req = new VentaRequest();
+            req.setVersion(0);
+            req.setItems(List.of(buildItem(1L, 1L))); // subtotal = 100.0
+            req.setDescuentoGlobal(badDiscount);
+            assertThrows(BusinessRuleException.class, () -> ventaService.modificarCarrito(99L, req, 1L));
+        }
+
+        double[] badSurcharges = {Double.NaN, Double.POSITIVE_INFINITY, -5.0};
+        for (double badSurcharge : badSurcharges) {
+            VentaRequest req = new VentaRequest();
+            req.setVersion(0);
+            req.setItems(List.of(buildItem(1L, 1L)));
+            req.setRecargoGlobal(badSurcharge);
+            assertThrows(BusinessRuleException.class, () -> ventaService.modificarCarrito(99L, req, 1L));
+        }
+
+        verifyNoInteractions(stockRepository);
+        verify(ventaRepository, never()).marcarDetallesComoAnulados(anyLong());
+        verify(ventaRepository, never()).saveDetalles(any());
+    }
+
+    @Test
+    @DisplayName("modificarCarrito: rejects cart shrink when payments + cheques exceed finalTotal + saldoGenerado")
+    void modificarCarrito_RejectsTotalBelowPaidPlusCheques_WithoutMutation() {
+        when(ventaRepository.findById(99L)).thenReturn(Optional.of(buildPendingSale(99L, 0)));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(buildProduct(1L)));
+
+        VentaRequest.PagoRequest pago = new VentaRequest.PagoRequest();
+        pago.setMetodoPagoId(1L);
+        pago.setMonto(60.0);
+
+        AlertaChequeRequest cheque = new AlertaChequeRequest();
+        cheque.setMonto(50.0);
+        cheque.setFechaCobro(LocalDate.now().plusDays(7));
+
+        VentaRequest req = new VentaRequest();
+        req.setVersion(0);
+        req.setItems(List.of(buildItem(1L, 1L))); // finalTotal = 100.0, saldoGenerado = 0.0 < totalAbonado = 110.0
+        req.setPagos(List.of(pago));
+        req.setCheques(List.of(cheque));
+
+        BusinessRuleException ex = assertThrows(BusinessRuleException.class,
+                () -> ventaService.modificarCarrito(99L, req, 1L));
+        assertTrue(ex.getMessage().contains("no puede ser menor al monto abonado"));
+        assertFalse(ex.getMessage().contains("saldo generado"));
+
+        verifyNoInteractions(stockRepository);
+        verify(ventaRepository, never()).marcarDetallesComoAnulados(anyLong());
+        verify(ventaRepository, never()).saveDetalles(any());
+    }
+
+    @Test
+    @DisplayName("modificarCarrito: explicit empty removedPagoIds preserves concurrent external DB payment and rejects over-shrunk total before mutating")
+    void modificarCarrito_ExplicitRemovalLists_PreserveExternalPaymentsAndValidatePreMutation() {
+        when(ventaRepository.findById(99L)).thenReturn(Optional.of(buildPendingSale(99L, 0)));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(buildProduct(1L)));
+
+        PagoVenta existingPago = new PagoVenta(101L, 99L, 1L, 50.0, null, false, 1L);
+        PagoVenta concurrentExternalPago = new PagoVenta(102L, 99L, 1L, 80.0, null, false, 1L);
+        when(ventaRepository.findPagosActivosByVentaId(99L)).thenReturn(List.of(existingPago, concurrentExternalPago));
+
+        // 1. Rejection case: finalTotal (100.0) < kept pagos (130.0) -> must abort BEFORE mutating detalles/stock/pagos
+        VentaRequest rejectReq = new VentaRequest();
+        rejectReq.setVersion(0);
+        rejectReq.setItems(List.of(buildItem(1L, 1L))); // 100.0
+        rejectReq.setPagos(List.of()); // Client didn't even know about 102, but explicitly removes nothing
+        rejectReq.setRemovedPagoIds(List.of());
+        rejectReq.setRemovedChequeIds(List.of());
+
+        assertThrows(BusinessRuleException.class, () -> ventaService.modificarCarrito(99L, rejectReq, 1L));
+        verifyNoInteractions(stockRepository);
+        verify(ventaRepository, never()).marcarDetallesComoAnulados(anyLong());
+        verify(ventaRepository, never()).updatePagoAnulado(anyLong());
+
+        // 2. Success case: remove 101 explicitly while 102 (omitted from request.pagos) stays untouched
+        VentaRequest okReq = new VentaRequest();
+        okReq.setVersion(0);
+        okReq.setItems(List.of(buildItem(1L, 1L))); // 100.0 >= remaining 80.0
+        okReq.setPagos(List.of());
+        okReq.setRemovedPagoIds(List.of(101L));
+        okReq.setRemovedChequeIds(List.of());
+
+        ventaService.modificarCarrito(99L, okReq, 1L);
+
+        verify(ventaRepository).updatePagoAnulado(101L);
+        verify(ventaRepository, never()).updatePagoAnulado(102L);
     }
 }

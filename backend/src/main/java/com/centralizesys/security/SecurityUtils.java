@@ -22,6 +22,21 @@ public class SecurityUtils {
         return 0L;
     }
 
+    private static final String DEFAULT_USER_NAME = "Usuario";
+
+    public static String getAuthenticatedUserNombre() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth != null && auth.getPrincipal() instanceof CustomUserDetails userDetails) {
+            if (userDetails.getNombre() != null && !userDetails.getNombre().isBlank()) {
+                return userDetails.getNombre();
+            }
+            if (userDetails.getUsername() != null && !userDetails.getUsername().isBlank()) {
+                return userDetails.getUsername();
+            }
+        }
+        return DEFAULT_USER_NAME;
+    }
+
     public static boolean isCurrentUserEmpleado() {
         Authentication auth = SecurityContextHolder.getContext().getAuthentication();
         if (auth != null && auth.getAuthorities() != null) {

@@ -21,4 +21,8 @@ public class Constants {
     // SECURITY ERRORS
     public static final String ERR_UNAUTHORIZED = "Su sesión ha expirado o es inválida. Por favor, inicie sesión nuevamente.";
     public static final String ERR_ACCESS_DENIED = "Acceso denegado: No tiene permiso para realizar esta acción.";
+
+    // PENDING CART MODIFICATION ERRORS
+    public static final String ERR_CARRITO_MODIFICADO = "El carrito fue modificado por otro usuario mientras lo editabas. Por favor, recarga la página.";
+    public static final String ERR_NO_STOCK_LOCATIONS = "No hay ubicaciones de stock configuradas en el sistema.";
 }

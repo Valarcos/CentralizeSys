@@ -82,7 +82,7 @@ class VentaServiceValidationTest {
         VentaRequest request = new VentaRequest();
         request.setItems(List.of(item));
 
-        when(productRepository.findByIdIncludingInactive(99L)).thenReturn(Optional.empty());
+        when(productRepository.findAllByIdIncludingInactive(List.of(99L))).thenReturn(List.of());
 
         // Act & Assert
         assertThrows(ResourceNotFoundException.class, () -> ventaService.registrarVenta(request));
@@ -103,7 +103,7 @@ class VentaServiceValidationTest {
         item.setCantidad(1L);
 
         // Simulate defence-in-depth: the service receives the inactive product object
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(deletedProduct));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(deletedProduct));
 
         List<VentaRequest.ItemRequest> items = List.of(item);
 
@@ -128,7 +128,7 @@ class VentaServiceValidationTest {
         item.setProductoId(1L);
         item.setCantidad(2L);
 
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(deletedProduct));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(deletedProduct));
 
         java.util.Map<Long, Long> oldQuantities = java.util.Map.of(1L, 3L);
 
@@ -150,7 +150,7 @@ class VentaServiceValidationTest {
         item.setProductoId(1L);
         item.setCantidad(4L); // Attempting to increase
 
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(deletedProduct));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(deletedProduct));
 
         java.util.Map<Long, Long> oldQuantities = java.util.Map.of(1L, 3L); // Max allowed is 3
 
@@ -158,6 +158,58 @@ class VentaServiceValidationTest {
                 () -> ventaService.processItems(List.of(item), TipoVenta.MINORISTA, oldQuantities));
 
         assertTrue(ex.getMessage().contains("No puede incrementar su cantidad"));
+    }
+
+    @Test
+    @DisplayName("UT-23d: processItems throws when summed sub-items of an inactive product exceed the previous quantity")
+    void processItems_Throws_WhenSummedSubItemsOfInactiveProductExceedOldQuantity() {
+        Product deletedProduct = Product.builder().id(1L).codigo("OLD-CODE").descripcion("Producto Archivado")
+                .precioCosto(50.0).precioMayorista(80.0).precioMinorista(100.0)
+                .cantidadStock(0L).activo(false).build();
+
+        // Two sub-items sharing productoId: each (2) is <= oldQty (3) but the sum (4) is > oldQty
+        VentaRequest.ItemRequest subItemA = new VentaRequest.ItemRequest();
+        subItemA.setProductoId(1L);
+        subItemA.setCantidad(2L);
+        VentaRequest.ItemRequest subItemB = new VentaRequest.ItemRequest();
+        subItemB.setProductoId(1L);
+        subItemB.setCantidad(2L);
+
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(deletedProduct));
+
+        java.util.Map<Long, Long> oldQuantities = java.util.Map.of(1L, 3L);
+        List<VentaRequest.ItemRequest> items = List.of(subItemA, subItemB);
+
+        BusinessRuleException ex = assertThrows(BusinessRuleException.class,
+                () -> ventaService.processItems(items, TipoVenta.MINORISTA, oldQuantities));
+
+        assertTrue(ex.getMessage().contains("No puede incrementar su cantidad"));
+        verify(productRepository, times(1)).findAllByIdIncludingInactive(anyList());
+    }
+
+    @Test
+    @DisplayName("UT-23e: processItems throws BusinessRuleException when productoId is null")
+    void processItems_Throws_WhenProductoIdIsNull() {
+        VentaRequest.ItemRequest item = new VentaRequest.ItemRequest();
+        item.setProductoId(null);
+        item.setCantidad(1L);
+
+        List<VentaRequest.ItemRequest> items = List.of(item);
+
+        BusinessRuleException ex = assertThrows(BusinessRuleException.class,
+                () -> ventaService.processItems(items, TipoVenta.MINORISTA));
+
+        assertTrue(ex.getMessage().contains("identificador del producto"));
+        verifyNoInteractions(productRepository);
+    }
+
+    @Test
+    @DisplayName("UT-23f: processItems throws BusinessRuleException when items list is null or empty")
+    void processItems_Throws_WhenItemsNullOrEmpty() {
+        assertThrows(BusinessRuleException.class, () -> ventaService.processItems(null, TipoVenta.MINORISTA));
+        List<VentaRequest.ItemRequest> empty = Collections.emptyList();
+        assertThrows(BusinessRuleException.class, () -> ventaService.processItems(empty, TipoVenta.MINORISTA));
+        verifyNoInteractions(productRepository);
     }
 
     // --- PHASE 2.1 MATHEMATICAL EXPLOITS ---

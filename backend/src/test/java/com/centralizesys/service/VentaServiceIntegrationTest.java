@@ -498,4 +498,166 @@ class VentaServiceIntegrationTest extends BaseIntegrationTest {
 
         assertThrows(BusinessRuleException.class, () -> ventaService.registrarVenta(request));
     }
+
+    @Test
+    @DisplayName("IT-16: modificarCarrito reconciles multi-location stock (FIFO deduction & lowest ubicacion_id return) with version increments")
+    void modificarCarrito_MultiLocationStockReconciliation_EndToEnd() {
+        Long multiProdId = createTestProduct("MULTI-LOC-01", 100.0, 0L);
+        Long locLow = stockRepository.createLocation("DEP-A");
+        Long locHigh = stockRepository.createLocation("DEP-B");
+        stockRepository.addStock(multiProdId, locLow, 4L);
+        stockRepository.addStock(multiProdId, locHigh, 6L);
+
+        VentaRequest.ItemRequest createItem = new VentaRequest.ItemRequest();
+        createItem.setProductoId(multiProdId);
+        createItem.setCantidad(6L);
+
+        VentaRequest createReq = new VentaRequest();
+        createReq.setClienteNombre("Cliente Multi Ubicacion");
+        createReq.setItems(List.of(createItem));
+        createReq.setUsuarioId(testUserId);
+
+        // Step 1: crearPendiente takes 6 FIFO -> locLow: 4 -> 0, locHigh: 6 -> 4 (total stock = 4, version = 0)
+        Long pendingId = ventaService.crearPendiente(createReq, testUserId);
+
+        assertEquals(0L, stockAt(multiProdId, locLow));
+        assertEquals(4L, stockAt(multiProdId, locHigh));
+
+        // Step 2: reduce quantity 6 -> 3 (delta = -3) -> returns 3 to lowest ubicacion_id (locLow)
+        VentaRequest.ItemRequest shrinkItem = new VentaRequest.ItemRequest();
+        shrinkItem.setProductoId(multiProdId);
+        shrinkItem.setCantidad(3L);
+
+        VentaRequest shrinkReq = new VentaRequest();
+        shrinkReq.setVersion(0);
+        shrinkReq.setItems(List.of(shrinkItem));
+
+        VentaResponse shrinkRes = ventaService.modificarCarrito(pendingId, shrinkReq, testUserId);
+        assertEquals(1, shrinkRes.getVersion());
+
+        assertEquals(3L, stockAt(multiProdId, locLow));
+        assertEquals(4L, stockAt(multiProdId, locHigh));
+        assertEquals(7L, productTotalStock(multiProdId));
+
+        // Step 3: increase quantity 3 -> 8 (delta = +5) -> drains locLow (3 -> 0) then locHigh (4 -> 2)
+        VentaRequest.ItemRequest growItem = new VentaRequest.ItemRequest();
+        growItem.setProductoId(multiProdId);
+        growItem.setCantidad(8L);
+
+        VentaRequest growReq = new VentaRequest();
+        growReq.setVersion(1);
+        growReq.setItems(List.of(growItem));
+
+        VentaResponse growRes = ventaService.modificarCarrito(pendingId, growReq, testUserId);
+        assertEquals(2, growRes.getVersion());
+
+        assertEquals(0L, stockAt(multiProdId, locLow));
+        assertEquals(2L, stockAt(multiProdId, locHigh));
+        assertEquals(2L, productTotalStock(multiProdId));
+
+        Integer persistedVersion = jdbcTemplate.queryForObject(
+                "SELECT version FROM ventas WHERE id = ?", Integer.class, pendingId);
+        assertEquals(2, persistedVersion);
+    }
+
+    private Long stockAt(Long productId, Long ubicacionId) {
+        return jdbcTemplate.queryForObject(
+                "SELECT cantidad FROM stock_por_ubicacion WHERE producto_id = ? AND ubicacion_id = ?",
+                Long.class, productId, ubicacionId);
+    }
+
+    private Long productTotalStock(Long productId) {
+        return jdbcTemplate.queryForObject(
+                "SELECT cantidad_stock FROM productos WHERE id = ?", Long.class, productId);
+    }
+
+    @Test
+    @DisplayName("IT-17: modificarCarrito preserves concurrent external payment under empty removedPagoIds, removes explicit cheque, and blocks over-shrunk total before mutating")
+    void modificarCarrito_ExplicitRemovalGuard_PreservesExternalPaymentAndBlocksPreMutation() {
+        VentaRequest.ItemRequest initialItem = new VentaRequest.ItemRequest();
+        initialItem.setProductoId(testProductId);
+        initialItem.setCantidad(2L); // $200
+
+        VentaRequest.PagoRequest p1 = new VentaRequest.PagoRequest();
+        p1.setMetodoPagoId(1L);
+        p1.setMonto(50.0);
+
+        com.centralizesys.model.cheque.AlertaChequeRequest c1 = new com.centralizesys.model.cheque.AlertaChequeRequest();
+        c1.setMonto(40.0);
+        c1.setFechaCobro(java.time.LocalDate.now().plusDays(10));
+
+        VentaRequest createReq = new VentaRequest();
+        createReq.setClienteNombre("Client Explicit Guard");
+        createReq.setItems(List.of(initialItem));
+        createReq.setPagos(List.of(p1));
+        createReq.setCheques(List.of(c1));
+        createReq.setUsuarioId(testUserId);
+
+        Long pendingId = ventaService.crearPendiente(createReq, testUserId);
+        Long p1Id = jdbcTemplate.queryForObject(
+                "SELECT id FROM pagos_venta WHERE venta_id = ? AND anulado = false LIMIT 1",
+                Long.class, pendingId);
+        Long c1Id = jdbcTemplate.queryForObject(
+                "SELECT id FROM alertas_cheques WHERE venta_id = ? AND estado = 'PENDIENTE' LIMIT 1",
+                Long.class, pendingId);
+
+        // Concurrent external payment added without bumping ventas.version
+        PagoDeudaRequest externalPago = new PagoDeudaRequest();
+        externalPago.setMetodoPagoId(1L);
+        externalPago.setMontoPago(80.0);
+        externalPago.setUsuarioId(testUserId);
+        ventaService.registrarPago(pendingId, List.of(externalPago), testUserId);
+
+        Long externalPagoId = jdbcTemplate.queryForObject(
+                "SELECT id FROM pagos_venta WHERE venta_id = ? AND id <> ? AND anulado = false LIMIT 1",
+                Long.class, pendingId, p1Id);
+
+        // Save cart edit while client is unaware of externalPagoId (omitted from request.pagos), removing cheque c1Id explicitly
+        VentaRequest.PagoRequest pKeep = new VentaRequest.PagoRequest();
+        pKeep.setId(p1Id);
+        pKeep.setMetodoPagoId(1L);
+        pKeep.setMonto(50.0);
+
+        VentaRequest saveReq = new VentaRequest();
+        saveReq.setVersion(0);
+        saveReq.setItems(List.of(initialItem)); // $200 >= ($50 + $80)
+        saveReq.setPagos(List.of(pKeep));
+        saveReq.setRemovedPagoIds(List.of());
+        saveReq.setRemovedChequeIds(List.of(c1Id));
+
+        VentaResponse updated = ventaService.modificarCarrito(pendingId, saveReq, testUserId);
+        assertEquals(1, updated.getVersion());
+
+        Boolean p1Anulado = jdbcTemplate.queryForObject("SELECT anulado FROM pagos_venta WHERE id = ?", Boolean.class, p1Id);
+        Boolean externalAnulado = jdbcTemplate.queryForObject("SELECT anulado FROM pagos_venta WHERE id = ?", Boolean.class, externalPagoId);
+        String c1Estado = jdbcTemplate.queryForObject("SELECT estado FROM alertas_cheques WHERE id = ?", String.class, c1Id);
+        Integer activePagoCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM pagos_venta WHERE venta_id = ? AND anulado = false", Integer.class, pendingId);
+
+        assertFalse(p1Anulado);
+        assertFalse(externalAnulado, "Unseen external payment must survive when removedPagoIds is empty");
+        assertEquals("ANULADA", c1Estado, "Explicitly removed cheque must be marked ANULADA");
+        assertEquals(2, activePagoCount);
+
+        // Now shrink total below real kept DB payments ($100 < $130) -> must abort BEFORE mutating detalles_venta
+        VentaRequest.ItemRequest shrinkItem = new VentaRequest.ItemRequest();
+        shrinkItem.setProductoId(testProductId);
+        shrinkItem.setCantidad(1L); // $100
+
+        VentaRequest rejectReq = new VentaRequest();
+        rejectReq.setVersion(1);
+        rejectReq.setItems(List.of(shrinkItem));
+        rejectReq.setPagos(List.of(pKeep));
+        rejectReq.setRemovedPagoIds(List.of());
+        rejectReq.setRemovedChequeIds(List.of());
+
+        BusinessRuleException ex = assertThrows(BusinessRuleException.class,
+                () -> ventaService.modificarCarrito(pendingId, rejectReq, testUserId));
+        assertTrue(ex.getMessage().contains("no puede ser menor al monto abonado"));
+
+        Long activeDetailQty = jdbcTemplate.queryForObject(
+                "SELECT SUM(cantidad) FROM detalles_venta WHERE venta_id = ? AND anulado = false",
+                Long.class, pendingId);
+        assertEquals(2L, activeDetailQty, "Active detalles must remain untouched on pre-mutation rejection");
+    }
 }

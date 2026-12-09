@@ -528,49 +528,24 @@ public class VentaService {
     @Transactional
     public VentaResponse modificarCarrito(Long id, VentaRequest request, Long usuarioId) {
         validateRequest(request);
-        resolveClientForSale(request, usuarioId);
-        // PESSIMISTIC LOCK: Serialize modifications cleanly without MVCC bloat.
-        boolean isLocked = ventaRepository.lockVentaForUpdate(id, PENDIENTE);
-        if (!isLocked) throw new BusinessRuleException("El pedido está siendo modificado o ya no está pendiente.");
+        // PESSIMISTIC LOCK (first, before any read-for-write or mutation, incl. client creation):
+        // serializes modifications cleanly without MVCC bloat.
+        Boolean isLocked = Boolean.valueOf(ventaRepository.lockVentaForUpdate(id, PENDIENTE));
+        if (!Boolean.TRUE.equals(isLocked)) {
+            throw new BusinessRuleException("El pedido está siendo modificado o ya no está pendiente.");
+        }
 
         // READ LATEST COMMITTED STATE (after acquiring the lock)
         Venta pendingSale = ventaRepository.findById(id).orElseThrow(() -> new ResourceNotFoundException(VENTA_PENDIENTE, id));
         if (!PENDIENTE.equals(pendingSale.getEstado())) throw new BusinessRuleException("Solo se puede modificar un pedido en estado PENDIENTE.");
 
-        // OPTIMISTIC LOCK: Prevent Last-Writer-Wins data loss
-        if (request.getVersion() != null && !request.getVersion().equals(pendingSale.getVersion())) {
-            throw new BusinessRuleException("El carrito fue modificado por otro usuario mientras lo editabas. Por favor, recarga la página.");
-        }
-
-        // Resolve Client Identity properly for partial updates vs explicit clearing
-        if (request.getClienteId() == null && request.getClienteNombre() == null) {
-            // Partial update: preserve existing client
-            request.setClienteId(pendingSale.getClienteId());
-            request.setClienteNombre(pendingSale.getClienteNombre());
-        } else {
-            // Explicit client change
-            resolveClientForSale(request, usuarioId);
-
-            if ((request.getClienteId() == null || request.getClienteId().equals(999L)) &&
-                    (request.getClienteNombre() == null || request.getClienteNombre().trim().isEmpty() || request.getClienteNombre().trim().equalsIgnoreCase("Consumidor Final"))) {
-                throw new BusinessRuleException("Regla de Negocio: Un pedido pendiente no puede ser anónimo. Debe asignarse a un cliente registrado.");
-            }
-        }
+        assertPendingVersionMatches(pendingSale, request);
+        resolvePendingSaleClient(request, pendingSale, usuarioId);
 
         Long resolvedClienteId = request.getClienteId();
         String resolvedClienteNombre = request.getClienteNombre();
 
-        // ANTI-THEFT LEDGER GUARD: Prevent stealing Saldo a Favor via identity swap
-        if (!java.util.Objects.equals(pendingSale.getClienteId(), resolvedClienteId)) {
-            MetodoPago saldoMethod = metodoPagoRepository.findByAcronimo(SALDO_ACRONIMO).orElse(null);
-            if (saldoMethod != null) {
-                boolean hasSaldoPayments = ventaRepository.findPagosActivosByVentaId(id).stream()
-                        .anyMatch(p -> p.getMetodoPagoId().equals(saldoMethod.getId()));
-                if (hasSaldoPayments) {
-                    throw new BusinessRuleException("Integridad de Datos: No se puede cambiar el cliente de un pedido pendiente que tiene señas abonadas con 'Saldo a Favor'. Anule el pago primero para reintegrar los fondos al cliente original.");
-                }
-            }
-        }
+        assertNoSaldoPaymentsOnClientSwap(id, pendingSale, resolvedClienteId);
 
         TipoVenta tipoVenta = request.getTipoVenta() != null ? request.getTipoVenta() : TipoVenta.valueOf(pendingSale.getTipoVenta());
 
@@ -592,80 +567,37 @@ public class VentaService {
         if (Double.isNaN(recargoGlobal) || Double.isInfinite(recargoGlobal)) throw new BusinessRuleException("Valor de recargo inválido.");
         if (recargoGlobal < 0) throw new BusinessRuleException("El recargo global no puede ser negativo.");
 
+        // Pre-resolve active payments/cheques & removals strictly BEFORE mutating detalles or stock
+        List<PagoVenta> activePagos = ventaRepository.findPagosActivosByVentaId(id);
+        List<AlertaCheque> activeCheques = alertaChequeRepository.findByVentaId(id).stream()
+                .filter(c -> PENDIENTE.equals(c.getEstado())).toList();
+
+        boolean useExplicitRemovals = request.getRemovedPagoIds() != null || request.getRemovedChequeIds() != null;
+        java.util.Set<Long> pagoIdsToRemove = resolvePaymentIdsToRemove(activePagos, request, useExplicitRemovals);
+        java.util.Set<Long> chequeIdsToRemove = resolveChequeIdsToRemove(activeCheques, request, useExplicitRemovals);
+
+        assertNoRemovedCashedCheques(activePagos, pagoIdsToRemove);
+
         // Formula: Total = Subtotal - Descuento + Recargo
         Double finalTotal = Math.round((subtotal - descuentoGlobal + recargoGlobal) * 100.0) / 100.0;
-        Double totalPagado = request.getPagos() != null ? request.getPagos().stream().mapToDouble(VentaRequest.PagoRequest::getMonto).sum() : 0.0;
-        Double chequesPendientes = request.getCheques() != null ? request.getCheques().stream().mapToDouble(com.centralizesys.model.cheque.AlertaChequeRequest::getMonto).sum() : 0.0;
-        double totalAbonado = Math.round((totalPagado + chequesPendientes) * 100.0) / 100.0;
-        Double saldoGenerado = request.getSaldoGenerado();
-        if (finalTotal + saldoGenerado < totalAbonado) throw new BusinessRuleException(String.format("El nuevo total más el saldo generado ($%.2f) no puede ser menor al monto abonado ($%.2f).", finalTotal + saldoGenerado, totalAbonado));
-
-        if (!oldDetails.isEmpty()) {
-            for (DetalleVenta d : oldDetails) {
-                List<StockLocation> allLocations = stockRepository.findByProductId(d.getProductoId());
-                Long primaryLocId = allLocations.isEmpty() ? 1L : allLocations.getFirst().getUbicacionId();
-                stockRepository.addStock(d.getProductoId(), primaryLocId, d.getCantidad());
-            }
+        Double totalAbonado = computeResultingTotalAbonado(activePagos, pagoIdsToRemove, activeCheques, chequeIdsToRemove, request);
+        Double saldoGenerado = Double.valueOf(toSafeAmount(request.getSaldoGenerado()));
+        if (finalTotal + saldoGenerado < totalAbonado) {
+            String errorMsg = saldoGenerado > 0
+                    ? String.format("El nuevo total ($%.2f) más el saldo generado ($%.2f) no puede ser menor al monto abonado ($%.2f).", finalTotal, saldoGenerado, totalAbonado)
+                    : String.format("El nuevo total ($%.2f) no puede ser menor al monto abonado ($%.2f). Ajuste el carrito o los métodos de pago.", finalTotal, totalAbonado);
+            throw new BusinessRuleException(errorMsg);
         }
+
         ventaRepository.marcarDetallesComoAnulados(id);
 
         List<DetalleVenta> detalles = processedData.getDetalles();
         detalles.forEach(d -> { d.setVentaId(id); d.setAnulado(false); });
         ventaRepository.saveDetalles(detalles);
 
-        List<String> stockAlerts = updateStockFromDetails(detalles);
+        List<String> stockAlerts = reconcilePendingStockDelta(oldProductQuantities, detalles);
 
-        // ATOMIC PAYMENT PROCESSING (Delta Updates to preserve history)
-        List<PagoVenta> activePagos = ventaRepository.findPagosActivosByVentaId(id);
-        java.util.Set<Long> requestPagoIds = request.getPagos() != null
-                ? request.getPagos().stream().map(VentaRequest.PagoRequest::getId).filter(java.util.Objects::nonNull).collect(java.util.stream.Collectors.toSet())
-                : java.util.Collections.emptySet();
-
-        validateCashedChequePreservation(activePagos, requestPagoIds);
-
-        for (PagoVenta p : activePagos) {
-            if (!requestPagoIds.contains(p.getId())) {
-                metodoPagoRepository.findById(p.getMetodoPagoId())
-                        .filter(mp -> SALDO_ACRONIMO.equals(mp.getAcronimo()))
-                        .ifPresent(mp -> {
-                            if (pendingSale.getClienteId() != null) {
-                                clienteRepository.addSaldo(pendingSale.getClienteId(), Math.abs(p.getMonto()));
-                            }
-                        });
-                ventaRepository.updatePagoAnulado(p.getId());
-            }
-        }
-
-        List<AlertaCheque> activeCheques = alertaChequeRepository.findByVentaId(id).stream().filter(c -> PENDIENTE.equals(c.getEstado())).toList();
-        java.util.Set<Long> requestChequeIds = request.getCheques() != null
-                ? request.getCheques().stream().map(com.centralizesys.model.cheque.AlertaChequeRequest::getId).filter(java.util.Objects::nonNull).collect(java.util.stream.Collectors.toSet())
-                : java.util.Collections.emptySet();
-
-        for (AlertaCheque c : activeCheques) {
-            if (!requestChequeIds.contains(c.getId())) {
-                alertaChequeRepository.updateEstadoAtomic(c.getId(), ANULADA, PENDIENTE);
-            }
-        }
-
-        // Add new payments from request
-        if (request.getPagos() != null) {
-            List<VentaRequest.PagoRequest> newPagos = request.getPagos().stream().filter(p -> p.getId() == null).toList();
-            if (!newPagos.isEmpty()) {
-                VentaRequest dummyReq = new VentaRequest();
-                dummyReq.setClienteId(resolvedClienteId);
-                dummyReq.setPagos(newPagos);
-                processPagosPendientes(id, dummyReq, usuarioId);
-            }
-        }
-
-        if (request.getCheques() != null) {
-            List<com.centralizesys.model.cheque.AlertaChequeRequest> newCheques = request.getCheques().stream().filter(c -> c.getId() == null).toList();
-            if (!newCheques.isEmpty()) {
-                VentaRequest dummyReq = new VentaRequest();
-                dummyReq.setCheques(newCheques);
-                processChequesPendientes(id, dummyReq);
-            }
-        }
+        applyPendingPaymentAndChequeChanges(id, pendingSale, resolvedClienteId, usuarioId, activePagos, pagoIdsToRemove, activeCheques, chequeIdsToRemove, request);
 
         ventaRepository.updatePendingSaleHeader(id, finalTotal, descuentoGlobal, recargoGlobal, saldoGenerado, resolvedClienteId, resolvedClienteNombre, tipoVenta.name());
 
@@ -691,12 +623,208 @@ public class VentaService {
         );
     }
 
-    private void validateCashedChequePreservation(List<PagoVenta> activePagos, java.util.Set<Long> requestPagoIds) {
+    private void assertPendingVersionMatches(Venta pendingSale, VentaRequest request) {
+        // OPTIMISTIC LOCK: Prevent Last-Writer-Wins data loss and block explicit "version": null bypasses
+        Integer currentVersion = pendingSale.getVersion() != null ? pendingSale.getVersion() : Integer.valueOf(0);
+        if (!currentVersion.equals(request.getVersion())) {
+            throw new BusinessRuleException(Constants.ERR_CARRITO_MODIFICADO);
+        }
+    }
+
+    private void resolvePendingSaleClient(VentaRequest request, Venta pendingSale, Long usuarioId) {
+        // Resolve Client Identity properly for partial updates vs explicit clearing
+        if (request.getClienteId() == null && request.getClienteNombre() == null) {
+            // Partial update: preserve existing client
+            request.setClienteId(pendingSale.getClienteId());
+            request.setClienteNombre(pendingSale.getClienteNombre());
+            return;
+        }
+        // Explicit client change (runs strictly after the row lock + version guard)
+        resolveClientForSale(request, usuarioId);
+
+        boolean anonymousId = request.getClienteId() == null || request.getClienteId().equals(999L);
+        boolean anonymousName = request.getClienteNombre() == null || request.getClienteNombre().trim().isEmpty()
+                || request.getClienteNombre().trim().equalsIgnoreCase("Consumidor Final");
+        if (anonymousId && anonymousName) {
+            throw new BusinessRuleException("Regla de Negocio: Un pedido pendiente no puede ser anónimo. Debe asignarse a un cliente registrado.");
+        }
+    }
+
+    private void assertNoSaldoPaymentsOnClientSwap(Long id, Venta pendingSale, Long resolvedClienteId) {
+        // ANTI-THEFT LEDGER GUARD: Prevent stealing Saldo a Favor via identity swap
+        if (java.util.Objects.equals(pendingSale.getClienteId(), resolvedClienteId)) return;
+        MetodoPago saldoMethod = metodoPagoRepository.findByAcronimo(SALDO_ACRONIMO).orElse(null);
+        if (saldoMethod == null) return;
+        boolean hasSaldoPayments = ventaRepository.findPagosActivosByVentaId(id).stream()
+                .anyMatch(p -> p.getMetodoPagoId().equals(saldoMethod.getId()));
+        if (hasSaldoPayments) {
+            throw new BusinessRuleException("Integridad de Datos: No se puede cambiar el cliente de un pedido pendiente que tiene señas abonadas con 'Saldo a Favor'. Anule el pago primero para reintegrar los fondos al cliente original.");
+        }
+    }
+
+    /**
+     * Applies net per-product stock deltas (newQty - oldQty) in deterministic ascending
+     * productoId order so unchanged cart items execute zero stock queries/triggers and
+     * concurrent edits cannot deadlock on stock_por_ubicacion rows.
+     */
+    private List<String> reconcilePendingStockDelta(
+            java.util.Map<Long, Long> oldProductQuantities,
+            List<DetalleVenta> newDetails) {
+        java.util.Map<Long, Long> newProductQuantities = newDetails.stream()
+                .collect(java.util.stream.Collectors.toMap(
+                        DetalleVenta::getProductoId,
+                        DetalleVenta::getCantidad,
+                        Long::sum));
+
+        java.util.Map<Long, String> productDescriptions = new java.util.HashMap<>();
+        newDetails.forEach(d -> productDescriptions.putIfAbsent(d.getProductoId(), d.getDescripcionSnapshot()));
+
+        java.util.Set<Long> allProductIds = new java.util.TreeSet<>(newProductQuantities.keySet());
+        if (oldProductQuantities != null) {
+            allProductIds.addAll(oldProductQuantities.keySet());
+        }
+
+        List<String> stockAlerts = new ArrayList<>();
+        Long cachedSystemFallbackLocationId = null;
+
+        for (Long productoId : allProductIds) {
+            Long oldQty = oldProductQuantities != null ? oldProductQuantities.getOrDefault(productoId, 0L) : 0L;
+            Long newQty = newProductQuantities.getOrDefault(productoId, 0L);
+            Long delta = Long.valueOf(newQty - oldQty);
+
+            if (delta > 0L) {
+                String alerta = deductStockFromInventory(
+                        productoId,
+                        productDescriptions.getOrDefault(productoId, "Producto " + productoId),
+                        delta);
+                if (alerta != null) stockAlerts.add(alerta);
+            } else if (delta < 0L) {
+                List<StockLocation> locations = stockRepository.findByProductId(productoId);
+                Long targetLocId;
+                if (!locations.isEmpty()) {
+                    targetLocId = locations.getFirst().getUbicacionId();
+                } else {
+                    if (cachedSystemFallbackLocationId == null) {
+                        cachedSystemFallbackLocationId = fetchFirstSystemLocationId();
+                    }
+                    targetLocId = cachedSystemFallbackLocationId;
+                }
+                stockRepository.addStock(productoId, targetLocId, Long.valueOf(Math.abs(delta)));
+            }
+        }
+        return stockAlerts;
+    }
+
+    private Long fetchFirstSystemLocationId() {
+        List<com.centralizesys.model.product.Location> allLocations = stockRepository.findAllLocations();
+        if (allLocations.isEmpty()) {
+            throw new BusinessRuleException(Constants.ERR_NO_STOCK_LOCATIONS);
+        }
+        return allLocations.getFirst().getId();
+    }
+
+    private java.util.Set<Long> resolvePaymentIdsToRemove(
+            List<PagoVenta> activePagos, VentaRequest request, boolean useExplicitRemovals) {
+        if (useExplicitRemovals) {
+            java.util.Set<Long> requested = request.getRemovedPagoIds() != null
+                    ? new java.util.HashSet<>(request.getRemovedPagoIds())
+                    : java.util.Collections.emptySet();
+            return activePagos.stream().map(PagoVenta::getId).filter(requested::contains).collect(java.util.stream.Collectors.toSet());
+        }
+        java.util.Set<Long> keepIds = request.getPagos() != null
+                ? request.getPagos().stream().map(VentaRequest.PagoRequest::getId).filter(java.util.Objects::nonNull).collect(java.util.stream.Collectors.toSet())
+                : java.util.Collections.emptySet();
+        return activePagos.stream().map(PagoVenta::getId).filter(pid -> !keepIds.contains(pid)).collect(java.util.stream.Collectors.toSet());
+    }
+
+    private java.util.Set<Long> resolveChequeIdsToRemove(
+            List<AlertaCheque> activeCheques, VentaRequest request, boolean useExplicitRemovals) {
+        if (useExplicitRemovals) {
+            java.util.Set<Long> requested = request.getRemovedChequeIds() != null
+                    ? new java.util.HashSet<>(request.getRemovedChequeIds())
+                    : java.util.Collections.emptySet();
+            return activeCheques.stream().map(AlertaCheque::getId).filter(requested::contains).collect(java.util.stream.Collectors.toSet());
+        }
+        java.util.Set<Long> keepIds = request.getCheques() != null
+                ? request.getCheques().stream().map(AlertaChequeRequest::getId).filter(java.util.Objects::nonNull).collect(java.util.stream.Collectors.toSet())
+                : java.util.Collections.emptySet();
+        return activeCheques.stream().map(AlertaCheque::getId).filter(cid -> !keepIds.contains(cid)).collect(java.util.stream.Collectors.toSet());
+    }
+
+    private void assertNoRemovedCashedCheques(List<PagoVenta> activePagos, java.util.Set<Long> pagoIdsToRemove) {
         for (PagoVenta p : activePagos) {
-            if (!requestPagoIds.contains(p.getId())) {
+            if (pagoIdsToRemove.contains(p.getId())) {
                 alertaChequeRepository.findByPagoVentaId(p.getId()).ifPresent(cheque -> {
                     throw new BusinessRuleException(Constants.ERR_CANNOT_DELETE_CASHED_CHEQUE_PAYMENT);
                 });
+            }
+        }
+    }
+
+    private double toSafeAmount(Double amount) {
+        return amount != null ? amount : 0.0;
+    }
+
+    private Double computeResultingTotalAbonado(
+            List<PagoVenta> activePagos,
+            java.util.Set<Long> pagoIdsToRemove,
+            List<AlertaCheque> activeCheques,
+            java.util.Set<Long> chequeIdsToRemove,
+            VentaRequest request) {
+        double keptPagos = activePagos.stream()
+                .filter(p -> !pagoIdsToRemove.contains(p.getId()))
+                .mapToDouble(p -> toSafeAmount(p.getMonto())).sum();
+        double newPagos = request.getPagos() != null
+                ? request.getPagos().stream().filter(p -> p.getId() == null)
+                        .mapToDouble(p -> toSafeAmount(p.getMonto())).sum()
+                : 0.0;
+        double keptCheques = activeCheques.stream()
+                .filter(c -> !chequeIdsToRemove.contains(c.getId()))
+                .mapToDouble(c -> toSafeAmount(c.getMonto())).sum();
+        double newCheques = request.getCheques() != null
+                ? request.getCheques().stream().filter(c -> c.getId() == null)
+                        .mapToDouble(c -> toSafeAmount(c.getMonto())).sum()
+                : 0.0;
+        return Double.valueOf(Math.round((keptPagos + newPagos + keptCheques + newCheques) * 100.0) / 100.0);
+    }
+
+    private void applyPendingPaymentAndChequeChanges(
+            Long id, Venta pendingSale, Long resolvedClienteId, Long usuarioId,
+            List<PagoVenta> activePagos, java.util.Set<Long> pagoIdsToRemove,
+            List<AlertaCheque> activeCheques, java.util.Set<Long> chequeIdsToRemove,
+            VentaRequest request) {
+        for (PagoVenta p : activePagos) {
+            if (pagoIdsToRemove.contains(p.getId())) {
+                metodoPagoRepository.findById(p.getMetodoPagoId())
+                        .filter(mp -> SALDO_ACRONIMO.equals(mp.getAcronimo()))
+                        .ifPresent(mp -> {
+                            if (pendingSale.getClienteId() != null) {
+                                clienteRepository.addSaldo(pendingSale.getClienteId(), Math.abs(toSafeAmount(p.getMonto())));
+                            }
+                        });
+                ventaRepository.updatePagoAnulado(p.getId());
+            }
+        }
+        for (AlertaCheque c : activeCheques) {
+            if (chequeIdsToRemove.contains(c.getId())) {
+                alertaChequeRepository.updateEstadoAtomic(c.getId(), ANULADA, PENDIENTE);
+            }
+        }
+        if (request.getPagos() != null) {
+            List<VentaRequest.PagoRequest> newPagos = request.getPagos().stream().filter(p -> p.getId() == null).toList();
+            if (!newPagos.isEmpty()) {
+                VentaRequest dummyReq = new VentaRequest();
+                dummyReq.setClienteId(resolvedClienteId);
+                dummyReq.setPagos(newPagos);
+                processPagosPendientes(id, dummyReq, usuarioId);
+            }
+        }
+        if (request.getCheques() != null) {
+            List<AlertaChequeRequest> newCheques = request.getCheques().stream().filter(c -> c.getId() == null).toList();
+            if (!newCheques.isEmpty()) {
+                VentaRequest dummyReq = new VentaRequest();
+                dummyReq.setCheques(newCheques);
+                processChequesPendientes(id, dummyReq);
             }
         }
     }
@@ -923,27 +1051,21 @@ public class VentaService {
     }
 
     ProcessedSaleResult processItems(List<VentaRequest.ItemRequest> itemsReq, TipoVenta tipoVenta, java.util.Map<Long, Long> oldProductQuantities) {
+        if (itemsReq == null || itemsReq.isEmpty()) {
+            throw new BusinessRuleException("La venta debe tener al menos un producto.");
+        }
         ProcessedSaleResult result = new ProcessedSaleResult();
         result.setDetalles(new ArrayList<>());
+
+        java.util.Map<Long, Long> totalRequestedByProduct = sumRequestedQuantitiesByProduct(itemsReq);
+        java.util.Map<Long, Product> productMap = loadAndValidateProducts(totalRequestedByProduct, oldProductQuantities);
+
+        java.util.Map<String, java.util.Optional<Double>> wacCache = new java.util.HashMap<>();
         Double totalAcumulado = 0.0;
 
         for (VentaRequest.ItemRequest itemReq : itemsReq) {
-            if (itemReq.getCantidad() == null || itemReq.getCantidad() <= 0) {
-                throw new BusinessRuleException("La cantidad del producto debe ser mayor a cero.");
-            }
-
-            Product producto = productRepository.findByIdIncludingInactive(itemReq.getProductoId()).orElseThrow(() -> new ResourceNotFoundException("Producto", itemReq.getProductoId()));
-
-            if (!producto.isActivo()) {
-                Long oldQty = oldProductQuantities != null ? oldProductQuantities.get(producto.getId()) : null;
-                if (oldQty == null) {
-                    throw new BusinessRuleException("El producto '" + producto.getDescripcion() + "' está eliminado y no puede ser incluido.");
-                } else if (itemReq.getCantidad() > oldQty) {
-                    throw new BusinessRuleException("El producto '" + producto.getDescripcion() + "' está eliminado. No puede incrementar su cantidad (máximo permitido: " + oldQty + ").");
-                }
-            }
-
-            DetalleVenta detalle = createDetalleVenta(producto, itemReq, tipoVenta);
+            Product producto = productMap.get(itemReq.getProductoId());
+            DetalleVenta detalle = createDetalleVenta(producto, itemReq, tipoVenta, wacCache);
             result.getDetalles().add(detalle);
             totalAcumulado += detalle.getSubtotal();
         }
@@ -951,19 +1073,83 @@ public class VentaService {
         return result;
     }
 
+    /**
+     * Validates every ItemRequest and sums requested units per product (sub-items sharing a
+     * productoId are added together). LinkedHashMap preserves the request ordering.
+     */
+    private java.util.Map<Long, Long> sumRequestedQuantitiesByProduct(List<VentaRequest.ItemRequest> itemsReq) {
+        java.util.Map<Long, Long> totalRequestedByProduct = new java.util.LinkedHashMap<>();
+        for (VentaRequest.ItemRequest itemReq : itemsReq) {
+            if (itemReq.getProductoId() == null) {
+                throw new BusinessRuleException("El identificador del producto es obligatorio.");
+            }
+            if (itemReq.getCantidad() == null || itemReq.getCantidad() <= 0) {
+                throw new BusinessRuleException("La cantidad del producto debe ser mayor a cero.");
+            }
+            totalRequestedByProduct.merge(itemReq.getProductoId(), itemReq.getCantidad(), Long::sum);
+        }
+        return totalRequestedByProduct;
+    }
+
+    /**
+     * Loads all products (including archived ones) in a single query and enforces the
+     * archived-product limit: an archived product may be kept or reduced in a pending sale,
+     * but its summed quantity must never exceed the previously reserved quantity.
+     */
+    private java.util.Map<Long, Product> loadAndValidateProducts(
+            java.util.Map<Long, Long> totalRequestedByProduct,
+            java.util.Map<Long, Long> oldProductQuantities) {
+        List<Long> uniqueIds = new ArrayList<>(totalRequestedByProduct.keySet());
+        java.util.Map<Long, Product> productMap = productRepository.findAllByIdIncludingInactive(uniqueIds).stream()
+                .collect(java.util.stream.Collectors.toMap(Product::getId, java.util.function.Function.identity(), (a, b) -> a));
+
+        for (Long pid : uniqueIds) {
+            Product producto = productMap.get(pid);
+            if (producto == null) {
+                throw new ResourceNotFoundException("Producto", pid);
+            }
+            if (!producto.isActivo()) {
+                assertArchivedProductWithinPreviousQuantity(producto, totalRequestedByProduct.get(pid),
+                        oldProductQuantities != null ? oldProductQuantities.get(pid) : null);
+            }
+        }
+        return productMap;
+    }
+
+    private void assertArchivedProductWithinPreviousQuantity(Product producto, Long totalNewQty, Long oldQty) {
+        if (oldQty == null) {
+            throw new BusinessRuleException("El producto '" + producto.getDescripcion() + "' está eliminado y no puede ser incluido.");
+        }
+        if (totalNewQty > oldQty) {
+            throw new BusinessRuleException("El producto '" + producto.getDescripcion() + "' está eliminado. No puede incrementar su cantidad (máximo permitido: " + oldQty + ").");
+        }
+    }
+
     private String resolveFamilyDescripcion(Product producto) {
         return "1".equals(producto.getCodigo()) ? producto.getDescripcion() : null;
     }
 
-    private DetalleVenta createDetalleVenta(Product producto, VentaRequest.ItemRequest itemReq, TipoVenta tipoVenta) {
+    private DetalleVenta createDetalleVenta(
+            Product producto,
+            VentaRequest.ItemRequest itemReq,
+            TipoVenta tipoVenta,
+            java.util.Map<String, java.util.Optional<Double>> wacCache) {
         DetalleVenta detalle = new DetalleVenta();
         detalle.setProductoId(producto.getId());
         detalle.setCodigoSnapshot(producto.getCodigo());
         detalle.setDescripcionSnapshot(producto.getDescripcion());
 
         String familyDescripcion = resolveFamilyDescripcion(producto);
-        java.util.Optional<Double> wacOptional = productRepository.findWAC(producto.getCodigo(), familyDescripcion);
-        double wac = wacOptional.orElse(producto.getPrecioCosto());
+        String wacKey = producto.getCodigo() + "|"
+                + (familyDescripcion != null ? familyDescripcion.trim().toLowerCase(java.util.Locale.ROOT) : "");
+        java.util.Optional<Double> wacOptional = wacCache.computeIfAbsent(
+                wacKey, k -> productRepository.findWAC(producto.getCodigo(), familyDescripcion));
+
+        Double fallbackCosto = producto.getPrecioCosto();
+        if (wacOptional.isEmpty() && fallbackCosto == null) {
+            throw new BusinessRuleException(String.format("El producto '%s' no tiene costo configurado.", producto.getDescripcion()));
+        }
+        Double wac = wacOptional.orElse(fallbackCosto);
 
         detalle.setCostoSnapshot(Math.round(wac * 100.0) / 100.0);
         detalle.setCantidad(itemReq.getCantidad());

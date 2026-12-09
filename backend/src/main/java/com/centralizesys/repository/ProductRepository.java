@@ -106,6 +106,15 @@ public class ProductRepository {
         return namedJdbcTemplate.query(sql, parameters, rowMapper);
     }
 
+    public List<Product> findAllByIdIncludingInactive(List<Long> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return List.of();
+        }
+        String sql = "SELECT * FROM productos WHERE id IN (:ids)";
+        MapSqlParameterSource parameters = new MapSqlParameterSource(PARAM_IDS, ids);
+        return namedJdbcTemplate.query(sql, parameters, rowMapper);
+    }
+
     // Buscador por Código ART (Fundamental para sync con Excel)
     // Uses List<Product> to support multiple variants (same code, different cost)
     // SAFETY: Filters activo = true, preventing barcode/search from surfacing deleted products.

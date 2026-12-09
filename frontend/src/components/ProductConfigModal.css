@@ -1,6 +1,6 @@
-/* Increased width to avoid being too thin and tall */
+/* Increased width to comfortably fit qty, %/$ discounts, final price, and reason columns */
 .modal-content.product-config-modal {
-    max-width: 800px;
+    max-width: 900px;
     width: 90%;
     padding: 0;
     overflow: hidden;
@@ -66,6 +66,8 @@
 
 .config-list-header {
     display: flex;
+    align-items: center;
+    gap: 10px;
     padding: 8px;
     background-color: var(--surface-hover);
     border-radius: 8px;
@@ -92,13 +94,24 @@
     flex-shrink: 0;
 }
 
+.col-disc-pct {
+    width: 78px;
+    flex-shrink: 0;
+}
+
+.col-disc-abs {
+    width: 92px;
+    flex-shrink: 0;
+}
+
 .col-price {
-    width: 100px;
+    width: 105px;
     flex-shrink: 0;
 }
 
 .col-reason {
     flex-grow: 1;
+    min-width: 140px;
 }
 
 .col-action {
@@ -109,6 +122,7 @@
 }
 
 .config-qty-input,
+.config-disc-input,
 .config-price-input,
 .config-reason-input {
     width: 100%;
@@ -118,6 +132,10 @@
     background-color: var(--background-color);
     color: var(--text-primary);
     font-size: 0.9rem;
+}
+
+.config-disc-input {
+    text-align: right;
 }
 
 .config-qty-input:read-only,

@@ -147,13 +147,67 @@ class VentaServiceStockTest {
         item.setProductoId(1L);
         item.setCantidad(1L);
 
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
         // Return a WAC of $15.5
         when(productRepository.findWAC("WAC-CODE", null)).thenReturn(Optional.of(15.5));
 
         var result = ventaService.processItems(List.of(item), TipoVenta.MINORISTA);
 
         assertEquals(15.5, result.getDetalles().getFirst().getCostoSnapshot());
+    }
+
+    @Test
+    @DisplayName("processItems_CachesWACLookup_AcrossSubItemsOfSameFamily")
+    void processItems_CachesWACLookup_AcrossSubItemsOfSameFamily() {
+        Product p = Product.builder().id(1L).codigo("WAC-CODE").descripcion("Desc")
+                .precioCosto(10.0).precioMayorista(20.0).precioMinorista(30.0)
+                .cantidadStock(5L).activo(true).build();
+
+        // Three sub-items of the same product (e.g. perfect vs. flawed units with different discounts)
+        VentaRequest.ItemRequest subItemA = new VentaRequest.ItemRequest();
+        subItemA.setProductoId(1L);
+        subItemA.setCantidad(2L);
+        VentaRequest.ItemRequest subItemB = new VentaRequest.ItemRequest();
+        subItemB.setProductoId(1L);
+        subItemB.setCantidad(1L);
+        subItemB.setValorDescuento(5.0);
+        subItemB.setRazonDescuento("Fallado");
+        VentaRequest.ItemRequest subItemC = new VentaRequest.ItemRequest();
+        subItemC.setProductoId(1L);
+        subItemC.setCantidad(1L);
+
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
+        when(productRepository.findWAC("WAC-CODE", null)).thenReturn(Optional.of(15.5));
+
+        var result = ventaService.processItems(List.of(subItemA, subItemB, subItemC), TipoVenta.MINORISTA);
+
+        assertEquals(3, result.getDetalles().size());
+        verify(productRepository, times(1)).findWAC("WAC-CODE", null);
+        verify(productRepository, times(1)).findAllByIdIncludingInactive(anyList());
+        assertEquals("Fallado", result.getDetalles().get(1).getRazonDescuento());
+        assertEquals(5.0, result.getDetalles().get(1).getDescuentoValor());
+    }
+
+    @Test
+    @DisplayName("processItems_FailsFast_WhenNoWACAndNoFallbackCost")
+    void processItems_FailsFast_WhenNoWACAndNoFallbackCost() {
+        Product p = Product.builder().id(1L).codigo("WAC-CODE").descripcion("Sin Costo")
+                .precioCosto(null).precioMayorista(20.0).precioMinorista(30.0)
+                .cantidadStock(5L).activo(true).build();
+
+        VentaRequest.ItemRequest item = new VentaRequest.ItemRequest();
+        item.setProductoId(1L);
+        item.setCantidad(1L);
+
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
+        when(productRepository.findWAC("WAC-CODE", null)).thenReturn(Optional.empty());
+
+        List<VentaRequest.ItemRequest> items = List.of(item);
+        com.centralizesys.exception.BusinessRuleException ex = assertThrows(
+                com.centralizesys.exception.BusinessRuleException.class,
+                () -> ventaService.processItems(items, TipoVenta.MINORISTA));
+
+        assertTrue(ex.getMessage().contains("no tiene costo configurado"));
     }
 
     @Test
@@ -168,7 +222,7 @@ class VentaServiceStockTest {
         item.setProductoId(1L);
         item.setCantidad(1L);
 
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
         // DB says WAC is null (e.g. all stock is 0 or negative)
         when(productRepository.findWAC("WAC-CODE", null)).thenReturn(Optional.empty());
 
@@ -189,7 +243,7 @@ class VentaServiceStockTest {
         item.setProductoId(100L); // Item requests ID 100
         item.setCantidad(1L);
 
-        when(productRepository.findByIdIncludingInactive(100L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(100L))).thenReturn(List.of(p));
         when(productRepository.findWAC("WAC-CODE", null)).thenReturn(Optional.of(15.0));
 
         var result = ventaService.processItems(List.of(item), TipoVenta.MINORISTA);
@@ -209,7 +263,7 @@ class VentaServiceStockTest {
         item.setProductoId(10L);
         item.setCantidad(1L);
 
-        when(productRepository.findByIdIncludingInactive(10L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(10L))).thenReturn(List.of(p));
         // Expect findWAC to be called with ("1", "Generic Item")
         when(productRepository.findWAC("1", "Generic Item")).thenReturn(Optional.of(12.0));
 

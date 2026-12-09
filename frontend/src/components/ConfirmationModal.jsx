@@ -1,6 +1,6 @@
 import './ConfirmationModal.css';
 
-export default function ConfirmationModal({ title, message, onConfirm, onCancel, confirmText = "Confirmar", cancelText = "Cancelar", isWarning = false, thirdOptionText, onThirdOption }) {
+export default function ConfirmationModal({ title, message, onConfirm, onCancel, confirmText = "Confirmar", cancelText = "Cancelar", isWarning = false, thirdOptionText, onThirdOption, isSubmitting = false }) {
     return (
         <div className="modal-overlay">
             <div className={`modal-content confirmation-modal ${isWarning ? 'warning-border' : ''}`}>
@@ -11,16 +11,16 @@ export default function ConfirmationModal({ title, message, onConfirm, onCancel,
                     <p>{message}</p>
                 </div>
                 <div className="modal-actions">
-                    <button className="cancel-btn" onClick={onCancel}>
+                    <button className="cancel-btn" onClick={onCancel} disabled={isSubmitting}>
                         {cancelText}
                     </button>
                     {thirdOptionText && onThirdOption && (
-                        <button className="confirm-btn secondary-btn" onClick={onThirdOption}>
+                        <button className="confirm-btn secondary-btn" onClick={onThirdOption} disabled={isSubmitting}>
                             {thirdOptionText}
                         </button>
                     )}
-                    <button className={`confirm-btn ${isWarning ? 'warning-btn' : 'primary-btn'}`} onClick={onConfirm}>
-                        {confirmText}
+                    <button className={`confirm-btn ${isWarning ? 'warning-btn' : 'primary-btn'}`} onClick={onConfirm} disabled={isSubmitting}>
+                        {isSubmitting ? 'Procesando...' : confirmText}
                     </button>
                 </div>
             </div>

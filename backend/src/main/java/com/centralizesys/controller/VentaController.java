@@ -6,9 +6,11 @@ import com.centralizesys.model.sales.Venta;
 import com.centralizesys.model.sales.MetodoPago;
 import com.centralizesys.model.sales.VentaRequest;
 import com.centralizesys.model.sales.VentaReceiptDto;
+import com.centralizesys.model.sales.PendingEditPresenceResponse;
 import com.centralizesys.model.sales.VentaResponse;
 import com.centralizesys.repository.MetodoPagoRepository;
 import com.centralizesys.security.SecurityUtils;
+import com.centralizesys.service.PendingEditPresenceService;
 import com.centralizesys.service.VentaService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
@@ -23,11 +25,16 @@ public class VentaController {
 
     private final VentaService ventaService;
     private final MetodoPagoRepository metodoPagoRepository;
+    private final PendingEditPresenceService pendingEditPresenceService;
 
     @Autowired
-    public VentaController(VentaService ventaService, MetodoPagoRepository metodoPagoRepository) {
+    public VentaController(
+            VentaService ventaService,
+            MetodoPagoRepository metodoPagoRepository,
+            PendingEditPresenceService pendingEditPresenceService) {
         this.ventaService = ventaService;
         this.metodoPagoRepository = metodoPagoRepository;
+        this.pendingEditPresenceService = pendingEditPresenceService;
     }
 
     // --- TRANSACTIONS ---
@@ -58,10 +65,12 @@ public class VentaController {
         return ResponseEntity.status(HttpStatus.CREATED).build();
     }
 
+    @Idempotent
     @PostMapping("/{id}/finalizar")
     public ResponseEntity<VentaResponse> finalizarVenta(@PathVariable Long id) {
         Long authenticatedUserId = SecurityUtils.getAuthenticatedUserId();
         VentaResponse response = ventaService.finalizarVenta(id, authenticatedUserId);
+        pendingEditPresenceService.releaseAll(id);
         return ResponseEntity.ok(response);
     }
 
@@ -69,16 +78,45 @@ public class VentaController {
     public ResponseEntity<Void> cancelarPendiente(@PathVariable Long id) {
         Long authenticatedUserId = SecurityUtils.getAuthenticatedUserId();
         ventaService.cancelarPendiente(id, authenticatedUserId);
+        pendingEditPresenceService.releaseAll(id);
         return ResponseEntity.ok().build();
     }
 
+    @Idempotent
     @PutMapping("/{id}")
     public ResponseEntity<VentaResponse> modificarCarrito(
             @PathVariable Long id,
             @RequestBody VentaRequest request) {
         Long authenticatedUserId = SecurityUtils.getAuthenticatedUserId();
+        request.setUsuarioId(authenticatedUserId);
         VentaResponse response = ventaService.modificarCarrito(id, request, authenticatedUserId);
+        pendingEditPresenceService.releaseIfOwnedBy(id, authenticatedUserId);
         return ResponseEntity.ok(response);
+    }
+
+    @GetMapping("/{id}/edit-presence")
+    public ResponseEntity<PendingEditPresenceResponse> getEditPresence(@PathVariable Long id) {
+        Long authenticatedUserId = SecurityUtils.getAuthenticatedUserId();
+        return ResponseEntity.ok(pendingEditPresenceService.checkPresence(id, authenticatedUserId));
+    }
+
+    @PutMapping("/{id}/edit-presence")
+    public ResponseEntity<Void> claimEditPresence(
+            @PathVariable Long id,
+            @RequestParam(required = false) String tabId) {
+        Long authenticatedUserId = SecurityUtils.getAuthenticatedUserId();
+        String userNombre = SecurityUtils.getAuthenticatedUserNombre();
+        pendingEditPresenceService.claimOrRefresh(id, authenticatedUserId, tabId, userNombre);
+        return ResponseEntity.ok().build();
+    }
+
+    @DeleteMapping("/{id}/edit-presence")
+    public ResponseEntity<Void> releaseEditPresence(
+            @PathVariable Long id,
+            @RequestParam(required = false) String tabId) {
+        Long authenticatedUserId = SecurityUtils.getAuthenticatedUserId();
+        pendingEditPresenceService.releaseIfOwnedBy(id, authenticatedUserId, tabId);
+        return ResponseEntity.noContent().build();
     }
 
     @DeleteMapping("/{id}/pagos/{pagoId}")

@@ -11,6 +11,26 @@ import ClientChangeModal from '../components/ClientChangeModal';
 import { printVentaOrDeudaReceipt } from '../services/receiptService';
 import { blockNonNumericKeys, blockNonIntegerKeys, sanitizeNumericPaste, sanitizeIntegerPaste, enforceMoneyFormat } from '../utils/numericInput';
 import './VentaPage.css';
+import { logger } from '../utils/logger';
+import {
+    flushLocalQtyBuffer,
+    executePendingPutThenFinalize,
+    getMinCartItemQuantity,
+    calculateCartItemSubtotal,
+    PENDING_SALES_CHANNEL,
+    MSG_PENDING_UPDATED,
+    MSG_EDITING_PING,
+    MSG_EDITING_PONG,
+    MSG_EDITING_RELEASED,
+    PENDING_UPDATE_KIND_CART_OR_STATUS,
+    PENDING_UPDATE_KIND_PAYMENT,
+    notifyEditingReleasedInSiblingTab,
+    buildEditPresenceUrl
+} from '../utils/pendingSaleActions';
+
+const PENDING_SAVE_TIMEOUT_MS = 30000;
+const STOCK_MODAL_CONTINUE_DELAY_MS = 50;
+const SPLIT_DISCOUNT_LOCKED_TITLE = 'Descuentos configurados por unidad en ⚙️';
 
 /**
  * Groups raw product variants into family objects for the product grid.
@@ -54,6 +74,62 @@ function groupProducts(rawProducts) {
     return Array.from(familyMap.values());
 }
 
+/** Splits cart payments into regular pagos and cheques-a-cobrar for the unified backend payload. */
+function buildPaymentPayloads(payments) {
+    const pagosPayload = payments
+        .filter(p => !p.fechaCobro)
+        .map(p => ({ id: p.id || null, metodoPagoId: p.methodId, monto: p.amount }));
+    const chequesPayload = payments
+        .filter(p => !!p.fechaCobro)
+        .map(p => ({ id: p.id || null, monto: p.amount, fechaCobro: p.fechaCobro }));
+    return { pagosPayload, chequesPayload };
+}
+
+/** Maps cart items to ItemRequest rows (one row per non-zero sub-item sharing the same productoId). */
+function buildItemsPayload(items) {
+    return items.flatMap(item => {
+        if (item.subItems && item.subItems.length > 0) {
+            return item.subItems
+                .filter(sub => (Number(sub.quantity) || 0) > 0)
+                .map(sub => ({
+                    productoId: item.product.id,
+                    cantidad: sub.quantity,
+                    valorDescuento: sub.discount || 0,
+                    razonDescuento: sub.reason || null
+                }));
+        }
+        return [{
+            productoId: item.product.id,
+            cantidad: item.quantity,
+            valorDescuento: item.discount || 0
+        }];
+    });
+}
+
+/** Maps cart items to the receipt item rows shown after a completed sale. */
+function buildReceiptItems(items) {
+    return items.flatMap(i => {
+        if (i.subItems && i.subItems.length > 0) {
+            return i.subItems
+                .filter(sub => (Number(sub.quantity) || 0) > 0)
+                .map(sub => ({
+                    ...i.product,
+                    quantity: sub.quantity,
+                    unitPrice: i.unitPrice,
+                    discount: sub.discount,
+                    reason: sub.reason
+                }));
+        }
+        return [{
+            ...i.product,
+            quantity: i.quantity,
+            unitPrice: i.unitPrice,
+            discount: i.discount,
+            reason: i.reason || null
+        }];
+    });
+}
+
 export default function VentaPage() {
     const {
         cartItems,
@@ -75,13 +151,18 @@ export default function VentaPage() {
         removeFromCart,
         addPaymentMethod,
         removePaymentMethod,
+        removedPagoIds,
+        removedChequeIds,
         totals,
         initialClientName,
+        setInitialClientName,
         initialClientId,
         cartVersion,
+        setCartVersion,
         saldoGenerado,
         setSaldoGenerado,
-        loadCartFromPendingSale
+        loadCartFromPendingSale,
+        syncPaymentsFromServer
     } = useCart();
 
     // Variant picker state: tracks which family card is expanded
@@ -135,13 +216,58 @@ export default function VentaPage() {
         return () => { isMounted.current = false; };
     }, []);
 
+    // Soft advisory edit-presence keep-alive (120s) + StrictMode-safe unmount/pagehide release.
+    // Stops once lastSale is set so a cashier lingering on the receipt screen never re-claims presence on a finalized sale.
+    const pendingPresenceReleaseTimerRef = useRef(null);
+    const lastSaleRef = useRef(false);
+    useEffect(() => {
+        lastSaleRef.current = Boolean(lastSale);
+    }, [lastSale]);
+    useEffect(() => {
+        if (!editingPendingId || lastSale) return undefined;
+
+        if (pendingPresenceReleaseTimerRef.current) {
+            clearTimeout(pendingPresenceReleaseTimerRef.current);
+            pendingPresenceReleaseTimerRef.current = null;
+        }
+
+        const releaseWithFetchKeepalive = () => {
+            if (isRedirectingRef.current || lastSaleRef.current || typeof fetch !== 'function') return;
+            const token = localStorage.getItem('jwt');
+            if (!token) return;
+            const apiBase = (api?.defaults?.baseURL || import.meta.env.VITE_BACKEND_URL || 'http://localhost:8080/api').replace(/\/$/, '');
+            fetch(`${apiBase}${buildEditPresenceUrl(editingPendingId)}`, {
+                method: 'DELETE',
+                headers: { Authorization: `Bearer ${token}` },
+                keepalive: true
+            }).catch(() => {});
+        };
+
+        const intervalId = setInterval(() => {
+            Promise.resolve(api.put(buildEditPresenceUrl(editingPendingId), null, { silent: true })).catch(() => {});
+        }, 120000);
+
+        window.addEventListener('pagehide', releaseWithFetchKeepalive);
+        return () => {
+            clearInterval(intervalId);
+            window.removeEventListener('pagehide', releaseWithFetchKeepalive);
+            if (!isRedirectingRef.current && !lastSaleRef.current) {
+                const saleToRelease = editingPendingId;
+                pendingPresenceReleaseTimerRef.current = setTimeout(() => {
+                    pendingPresenceReleaseTimerRef.current = null;
+                    Promise.resolve(api.delete(buildEditPresenceUrl(saleToRelease), { silent: true })).catch(() => {});
+                }, 150);
+            }
+        };
+    }, [editingPendingId, lastSale]);
+
     useEffect(() => {
         const fetchClients = async () => {
             try {
                 const res = await api.get('/clientes');
                 if (isMounted.current) setAvailableClients(res.data);
             } catch (err) {
-                console.error("Error loading clients", err);
+                logger.error('[VentaPage::fetchClients]', { error: err });
             }
         };
         fetchClients();
@@ -166,7 +292,7 @@ export default function VentaPage() {
                         }
                     })
                     .catch(err => {
-                        console.error('Failed to fetch bulk products for pending cart:', err);
+                        logger.error('[VentaPage::loadPendingBulkProducts]', { error: err });
                     });
             }
 
@@ -200,6 +326,27 @@ export default function VentaPage() {
     const [configModalItem, setConfigModalItem] = useState(null);
 
     const [showClientChangeModal, setShowClientChangeModal] = useState(false);
+
+    // Pending-sale concurrency state: conflict modal, cross-tab banners and reload/sync locks
+    const [pendingConflictModal, setPendingConflictModal] = useState(null);
+    const [externalUpdateBanner, setExternalUpdateBanner] = useState(null);
+    const [paymentUpdateNotice, setPaymentUpdateNotice] = useState(null);
+    const [isReloadingPending, setIsReloadingPending] = useState(false);
+    const isReloadingRef = useRef(false);
+    const isSyncingPaymentsRef = useRef(false);
+    const isSubmittingRef = useRef(false);
+    const pendingClientOverrideRef = useRef(null);
+
+    const broadcastPendingUpdate = useCallback((ventaId, newVersion, kind = PENDING_UPDATE_KIND_CART_OR_STATUS) => {
+        if (typeof BroadcastChannel === 'undefined' || !ventaId) return;
+        try {
+            const channel = new BroadcastChannel(PENDING_SALES_CHANNEL);
+            channel.postMessage({ type: MSG_PENDING_UPDATED, ventaId: Number(ventaId), version: newVersion, kind });
+            channel.close();
+        } catch (err) {
+            logger.warn('[VentaPage::broadcastPendingUpdate]', { err });
+        }
+    }, []);
 
     // Req 4: Ref for payment amount input — enables auto-focus + select when a method is chosen.
     const paymentAmountRef = useRef(null);
@@ -261,10 +408,214 @@ export default function VentaPage() {
         }
     }, [totals.isOverpaid]);
 
+    // --- LOGIC: Reload / conflict probing for pending sales ---
+    const reloadPendingSaleFromServer = async (
+        saleId,
+        { silentSuccess = false, forceWhileSubmitting = false } = {}
+    ) => {
+        if (isReloadingRef.current || !saleId) return;
+        if (!forceWhileSubmitting && (isSubmittingRef.current || isSubmitting)) return;
+        isReloadingRef.current = true;
+        setIsReloadingPending(true);
+        try {
+            const [saleRes, pagosRes, chequesRes] = await Promise.all([
+                api.get(`/ventas/${saleId}`, { silent: true }),
+                api.get(`/ventas/${saleId}/pagos`, { silent: true }),
+                api.get(`/alertas/cheques/venta/${saleId}`, { silent: true })
+            ]);
+            if (!isMounted.current) return;
+            const reloadedSale = { ...saleRes.data, pagos: pagosRes.data, cheques: chequesRes.data };
+            if (reloadedSale.estado !== 'PENDIENTE') {
+                setPendingConflictModal(null);
+                setExternalUpdateBanner(null);
+                toast('Este pedido ya fue finalizado o cancelado. Redirigiendo a Cobros y Pedidos...', { icon: 'ℹ️' });
+                isRedirectingRef.current = true;
+                navigate('/cobros-y-pedidos', { state: { highlightedSaleId: saleId } });
+                return;
+            }
+            loadCartFromPendingSale(reloadedSale, paymentMethods);
+            setLocalQtyValues({});
+            setLastInvalidFieldId(null);
+            setShowStockModal(false);
+            setShowDebtModal(false);
+            setShowClientChangeModal(false);
+            setPendingAction(null);
+            pendingClientOverrideRef.current = null;
+
+            if (reloadedSale.items && reloadedSale.items.length > 0) {
+                const itemIds = [...new Set(reloadedSale.items.map(i => i.productoId || i.id).filter(Boolean))];
+                api.post('/productos/bulk', itemIds, { silent: true })
+                    .then(r => { if (isMounted.current && r.data?.length > 0) updateMultipleProductsData(r.data); })
+                    .catch(err => logger.error('[VentaPage::reloadPendingSaleBulk]', { error: err }));
+            }
+            setExternalUpdateBanner(null);
+            setPaymentUpdateNotice(null);
+            setPendingConflictModal(null);
+            if (!silentSuccess) {
+                toast.success(`Pedido #${saleId} recargado (versión ${reloadedSale.version ?? 0}).`);
+            }
+        } catch (err) {
+            logger.error('[VentaPage::reloadPendingSaleFromServer]', { error: err, saleId });
+            toast.error('No se pudo recargar el pedido.');
+        } finally {
+            isReloadingRef.current = false;
+            if (isMounted.current) setIsReloadingPending(false);
+        }
+    };
+
+    const syncPendingPaymentsFromServer = async (saleId) => {
+        if (!saleId || isSyncingPaymentsRef.current || isReloadingRef.current || isSubmittingRef.current) return;
+        isSyncingPaymentsRef.current = true;
+        try {
+            const [saleRes, pagosRes, chequesRes] = await Promise.all([
+                api.get(`/ventas/${saleId}`, { silent: true }),
+                api.get(`/ventas/${saleId}/pagos`, { silent: true }),
+                api.get(`/alertas/cheques/venta/${saleId}`, { silent: true })
+            ]);
+            if (!isMounted.current) return;
+            const serverSale = saleRes.data;
+            if (serverSale?.estado !== 'PENDIENTE') {
+                setPendingConflictModal(null);
+                setExternalUpdateBanner(null);
+                setPaymentUpdateNotice(null);
+                toast('Este pedido ya fue finalizado o cancelado. Redirigiendo a Cobros y Pedidos...', { icon: 'ℹ️' });
+                isRedirectingRef.current = true;
+                navigate('/cobros-y-pedidos', { state: { highlightedSaleId: saleId } });
+                return;
+            }
+            if (serverSale?.version !== undefined && serverSale?.version !== null) {
+                setCartVersion(serverSale.version);
+            }
+            syncPaymentsFromServer(pagosRes.data, chequesRes.data, paymentMethods);
+            setPaymentUpdateNotice('Se registraron o modificaron pagos desde otra pantalla. Por favor, revise la lista de métodos de pago y el saldo restante antes de guardar.');
+        } catch (err) {
+            logger.error('[VentaPage::syncPendingPaymentsFromServer]', { error: err, saleId });
+        } finally {
+            isSyncingPaymentsRef.current = false;
+        }
+    };
+
+    const broadcastHandlerRef = useRef(null);
+    useEffect(() => {
+        broadcastHandlerRef.current = (payload, channel) => {
+            if (Number(payload?.ventaId) !== Number(editingPendingId)) return;
+            if (payload?.type === MSG_EDITING_PING && !lastSaleRef.current) {
+                try {
+                    channel?.postMessage({
+                        type: MSG_EDITING_PONG,
+                        ventaId: Number(editingPendingId),
+                        probeId: payload.probeId
+                    });
+                } catch {
+                    // ignore closed channel edge cases
+                }
+                return;
+            }
+            if (payload?.type === MSG_EDITING_RELEASED && !lastSaleRef.current) {
+                Promise.resolve(api.put(buildEditPresenceUrl(editingPendingId), null, { silent: true })).catch(() => {});
+                return;
+            }
+            if (payload?.type !== MSG_PENDING_UPDATED) return;
+            if (payload?.kind === PENDING_UPDATE_KIND_PAYMENT) {
+                syncPendingPaymentsFromServer(editingPendingId);
+                return;
+            }
+            setExternalUpdateBanner({
+                version: payload.version ?? null,
+                message: 'Este pedido recibió cambios o fue cerrado desde otra pestaña. Al recargar se traerán esos datos, pero perderá los cambios sin guardar de esta pantalla.'
+            });
+        };
+    });
+
+    // Placed strictly after handler declarations to prevent React TDZ errors
+    // TODO: [EPIC] Subscribe to APP_REVALIDATE_EVENT when editingPendingId is set to probe GET /ventas/${editingPendingId} after iPad Safari bfcache / background resume and cross-device edits.
+    useEffect(() => {
+        if (typeof BroadcastChannel === 'undefined' || !editingPendingId) return undefined;
+        let channel;
+        try {
+            channel = new BroadcastChannel(PENDING_SALES_CHANNEL);
+            channel.onmessage = (event) => {
+                broadcastHandlerRef.current?.(event?.data, channel);
+            };
+        } catch (err) {
+            logger.warn('[VentaPage::BroadcastChannelSubscribe]', { err });
+        }
+        return () => {
+            if (channel) channel.close();
+        };
+    }, [editingPendingId]);
+
+    /**
+     * After a failed PUT: when the failure is a timeout/network error or a version/state conflict,
+     * probes the server and opens the matching modal instead of firing a generic error toast.
+     * @returns {Promise<boolean>} true when the error was handled (modal opened), false otherwise.
+     */
+    const probePendingConflictOnError = async (error, saleId) => {
+        if (!saleId) return false;
+        const msg = error.response?.data?.message || '';
+        const isTimeoutOrNetwork = error.code === 'ECONNABORTED' || !error.response;
+        const isVersionOrStateConflict = msg.includes('modificado por otro usuario')
+            || msg.includes('modificado concurrentemente')
+            || msg.includes('ya no está pendiente');
+
+        if (!isTimeoutOrNetwork && !isVersionOrStateConflict) return false;
+
+        try {
+            const checkRes = await api.get(`/ventas/${saleId}`, { silent: true });
+            if (!isMounted.current) return true;
+            const serverSale = checkRes.data;
+            const localVer = cartVersion ?? 0;
+            const serverVer = serverSale?.version ?? 0;
+
+            if (isTimeoutOrNetwork && serverSale?.estado === 'PENDIENTE' && serverVer > localVer) {
+                setPendingConflictModal({
+                    kind: 'TIMEOUT_SAVED',
+                    serverSale,
+                    message: `La respuesta tardó más de lo esperado, pero el pedido #${saleId} ya quedó guardado en el servidor (versión ${serverVer}, total ${formatCurrency(serverSale.totalVenta)}). ¿Qué desea hacer?`
+                });
+                return true;
+            }
+
+            if (serverSale?.estado !== 'PENDIENTE' || serverVer !== localVer) {
+                setPendingConflictModal({
+                    kind: 'CONFLICT',
+                    serverSale,
+                    message: serverSale?.estado !== 'PENDIENTE'
+                        ? `El pedido #${saleId} ya cambió a estado ${serverSale?.estado} (en otra pestaña o por otro usuario).`
+                        : `El pedido #${saleId} fue actualizado en otra pestaña, ventana o por otro usuario (su pantalla: v${localVer}, servidor: v${serverVer}, total actual: ${formatCurrency(serverSale.totalVenta)}). Puede recargar los datos actuales del servidor o volver a revisar sus cambios antes de recargar.`
+                });
+                return true;
+            }
+        } catch (probeError) {
+            logger.error('[VentaPage::probePendingConflictOnError]', { error: probeError, saleId });
+        }
+        return false;
+    };
+
+    /**
+     * Synchronously commits any un-blurred quantity inputs (localQtyValues) and returns the
+     * resulting cart snapshot, so callers never read a stale closure after updateQuantity().
+     */
+    const clearLocalQtyAndWarning = (productId) => {
+        setLocalQtyValues(prev => {
+            if (prev[productId] === undefined) return prev;
+            const next = { ...prev };
+            delete next[productId];
+            return next;
+        });
+        setLastInvalidFieldId(prev => prev === productId ? null : prev);
+    };
+
+    const flushLocalQtyValuesAndSnapshot = () => {
+        const { flushedCartItems, hasChanges } = flushLocalQtyBuffer(cartItems, localQtyValues, updateQuantity);
+        if (hasChanges) setLocalQtyValues({});
+        return { flushedCartItems };
+    };
+
     // --- LOGIC: Validate Stock ---
-    const checkStockAvailability = () => {
+    const checkStockAvailability = (itemsToCheck = cartItems) => {
         const issues = [];
-        cartItems.forEach(item => {
+        itemsToCheck.forEach(item => {
             const originalReserved = item.originalReservedQuantity || 0;
             const availableStock = item.product.cantidadStock + originalReserved;
 
@@ -276,26 +627,10 @@ export default function VentaPage() {
     };
 
     const handlePrePaymentCheck = () => {
-        // Sync any un-blurred inputs BEFORE checking stock!
-        let hasPendingSync = false;
-        Object.keys(localQtyValues).forEach(id => {
-            const raw = localQtyValues[id];
-            if (raw !== undefined) {
-                const val = parseInt(raw, 10);
-                if (!isNaN(val) && val >= 1) {
-                    updateQuantity(Number(id), val);
-                    hasPendingSync = true;
-                }
-            }
-        });
-
-        if (hasPendingSync) {
-            setLocalQtyValues({}); // Clear the buffer
-            setTimeout(() => handlePrePaymentCheck(), 0); // Retry after React state propagates
-            return;
-        }
-
-        const issues = checkStockAvailability();
+        if (isSubmittingRef.current || isSubmitting || isReloadingRef.current || isReloadingPending) return;
+        // Sync any un-blurred inputs BEFORE checking stock, using a synchronous snapshot
+        const { flushedCartItems } = flushLocalQtyValuesAndSnapshot();
+        const issues = checkStockAvailability(flushedCartItems);
         if (issues.length > 0) {
             setPendingAction('FINALIZE'); // Stamp intent before showing modal
             setAffectedProducts(issues);
@@ -311,7 +646,7 @@ export default function VentaPage() {
             if (remaining > 0.01) {
                 setShowDebtModal(true);
             } else {
-                handleFinalizeSale();
+                handleFinalizeSale(flushedCartItems);
             }
         }
     };
@@ -356,20 +691,39 @@ export default function VentaPage() {
                 // Auto-close modal if all issues are resolved — user must then re-click their action button
                 setShowStockModal(false);
                 setPendingAction(null); // Clear intent — user will re-confirm their action
+                pendingClientOverrideRef.current = null;
             }
         } catch (error) {
-            console.error('Error refreshing after stock correction', error);
+            logger.error('[VentaPage::handleStockCorrected]', { error, productId });
             toast.error('Error al verificar el stock corregido');
         }
     };
 
-    const isSubmittingRef = useRef(false);
+    const buildSalePayload = ({ activeItems, clientId, finalClientName }) => {
+        const { pagosPayload, chequesPayload } = buildPaymentPayloads(payments);
+        return {
+            version: cartVersion,
+            clienteNombre: finalClientName,
+            clienteId: clientId,
+            tipoVenta: saleType,
+            descuentoGlobal: globalDiscount,
+            recargoGlobal: globalSurcharge,
+            saldoGenerado: saldoGenerado,
+            items: buildItemsPayload(activeItems),
+            pagos: pagosPayload,
+            cheques: chequesPayload.length > 0 ? chequesPayload : undefined,
+            ...(editingPendingId ? { removedPagoIds, removedChequeIds } : {})
+        };
+    };
 
-    const handleFinalizeSale = async () => {
-        if (isSubmittingRef.current) return;
+    const handleFinalizeSale = async (cartItemsOverride = null) => {
+        if (isSubmittingRef.current || isSubmitting || isReloadingRef.current || isReloadingPending) return;
+
+        // Guard against React SyntheticEvents (e.g. onConfirm={handleFinalizeSale}) being passed as the first argument
+        const activeItems = Array.isArray(cartItemsOverride) ? cartItemsOverride : cartItems;
 
         // 0. Empty check
-        if (!cartItems || cartItems.length === 0) {
+        if (!activeItems || activeItems.length === 0) {
             toast.error("El carrito está vacío");
             return;
         }
@@ -388,52 +742,26 @@ export default function VentaPage() {
             isSubmittingRef.current = true;
             setIsSubmitting(true);
 
-            // Split payments into standard pagos and cheques for the unified backend endpoint.
-            const pagosPayload = payments
-                .filter(p => !p.fechaCobro)
-                .map(p => ({ id: p.id || null, metodoPagoId: p.methodId, monto: p.amount }));
-
-            const chequesPayload = payments
-                .filter(p => !!p.fechaCobro)
-                .map(p => ({ id: p.id || null, monto: p.amount, fechaCobro: p.fechaCobro }));
-
-            const saleData = {
-                version: cartVersion,
-                clienteNombre: clientName,
-                clienteId: selectedClientObj?.id || null,
-                tipoVenta: saleType,
-                descuentoGlobal: globalDiscount,
-                recargoGlobal: globalSurcharge,
-                saldoGenerado: saldoGenerado,
-                items: cartItems.flatMap(item => {
-                    if (item.subItems && item.subItems.length > 0) {
-                        return item.subItems.map(sub => ({
-                            productoId: item.product.id,
-                            cantidad: sub.quantity,
-                            valorDescuento: sub.discount || 0,
-                            razonDescuento: sub.reason || null
-                        }));
-                    }
-                    return [{
-                        productoId: item.product.id,
-                        cantidad: item.quantity,
-                        valorDescuento: item.discount || 0
-                    }];
-                }),
-                pagos: pagosPayload,
-                cheques: chequesPayload.length > 0 ? chequesPayload : undefined
-            };
+            const saleData = buildSalePayload({
+                activeItems,
+                clientId: selectedClientObj?.id || null,
+                finalClientName: clientName
+            });
 
             let response;
             if (editingPendingId) {
-                // 1. Update Cart (which now atomically processes payments)
-                await api.put(`/ventas/${editingPendingId}`, saleData);
-
-                // 2. Finalize
-                response = await api.post(`/ventas/${editingPendingId}/finalizar`);
+                response = await executePendingPutThenFinalize({
+                    apiClient: api,
+                    pendingId: editingPendingId,
+                    saleData,
+                    timeoutMs: PENDING_SAVE_TIMEOUT_MS,
+                    setCartVersion,
+                    broadcastPendingUpdate,
+                    reloadPendingSaleFromServer
+                });
                 toast.success("Pedido finalizado con éxito");
             } else {
-                response = await api.post('/ventas', saleData);
+                response = await api.post('/ventas', saleData, { silent: true, timeout: PENDING_SAVE_TIMEOUT_MS });
                 toast.success("Venta registrada con éxito");
             }
 
@@ -447,32 +775,22 @@ export default function VentaPage() {
                 client: clientName,
                 user: localStorage.getItem('userName') || 'Sistema',
                 saleType: saleType,
-                items: cartItems.flatMap(i => {
-                    if (i.subItems && i.subItems.length > 0) {
-                        return i.subItems.map(sub => ({
-                            ...i.product,
-                            quantity: sub.quantity,
-                            unitPrice: i.unitPrice,
-                            discount: sub.discount,
-                            reason: sub.reason
-                        }));
-                    }
-                    return [{
-                        ...i.product,
-                        quantity: i.quantity,
-                        unitPrice: i.unitPrice,
-                        discount: i.discount,
-                        reason: i.reason || null
-                    }];
-                }),
+                items: buildReceiptItems(activeItems),
                 payments: payments,
                 total: totals.total,
                 globalDiscount: globalDiscount,
                 globalSurcharge: globalSurcharge
             });
         } catch (error) {
-            console.error("Sale Error:", error);
-            const msg = error.response?.data?.message;
+            logger.error('[VentaPage::handleFinalizeSale]', { error, editingPendingId });
+            if (editingPendingId && error.putSucceeded) {
+                if (!isMounted.current || isRedirectingRef.current) return;
+            } else if (editingPendingId) {
+                const handled = await probePendingConflictOnError(error, editingPendingId);
+                if (handled) return;
+            }
+            const msg = error.response?.data?.message
+                || (error.code === 'ECONNABORTED' ? 'La operación tardó demasiado. Verifique en Cobros y Pedidos si el pedido se actualizó.' : error.message);
             if (msg) toast.error(msg);
         } finally {
             if (isMounted.current) {
@@ -488,74 +806,78 @@ export default function VentaPage() {
      * (direct path) AND from the StockWarningModal's onContinue callback (via pendingAction='SAVE_PENDING').
      * Kept inside VentaPage to maintain closure over fresh React state.
      */
-    const executeSaveAsPending = async (overrideClientId, overrideClientName) => {
-        if (isSubmittingRef.current) return;
+    const executeSaveAsPending = async (
+        overrideClientId,
+        overrideClientName,
+        { cartItemsOverride = null } = {}
+    ) => {
+        if (isSubmittingRef.current || isSubmitting || isReloadingRef.current || isReloadingPending) return;
+        isSubmittingRef.current = true;
+        setIsSubmitting(true);
         try {
-            isSubmittingRef.current = true;
-            setIsSubmitting(true);
-            const pagosPayload = payments
-                .filter(p => !p.fechaCobro)
-                .map(p => ({ id: p.id || null, metodoPagoId: p.methodId, monto: p.amount }));
-
-            const chequesPayload = payments
-                .filter(p => !!p.fechaCobro)
-                .map(p => ({ id: p.id || null, monto: p.amount, fechaCobro: p.fechaCobro }));
-
+            const activeItems = Array.isArray(cartItemsOverride) ? cartItemsOverride : cartItems;
             const finalClientId = overrideClientId !== undefined ? overrideClientId : (selectedClientObj?.id || null);
             const finalClientName = overrideClientName !== undefined ? overrideClientName : clientName;
 
-            const saleData = {
-                version: cartVersion,
-                clienteNombre: finalClientName,
-                clienteId: finalClientId,
-                tipoVenta: saleType,
-                descuentoGlobal: globalDiscount,
-                recargoGlobal: globalSurcharge,
-                saldoGenerado: saldoGenerado,
-                items: cartItems.flatMap(item => {
-                    if (item.subItems && item.subItems.length > 0) {
-                        return item.subItems.map(sub => ({
-                            productoId: item.product.id,
-                            cantidad: sub.quantity,
-                            valorDescuento: sub.discount || 0,
-                            razonDescuento: sub.reason || null
-                        }));
-                    }
-                    return [{
-                        productoId: item.product.id,
-                        cantidad: item.quantity,
-                        valorDescuento: item.discount || 0
-                    }];
-                }),
-                pagos: pagosPayload,
-                cheques: chequesPayload.length > 0 ? chequesPayload : undefined
-            };
+            const saleData = buildSalePayload({
+                activeItems,
+                clientId: finalClientId,
+                finalClientName
+            });
 
             if (editingPendingId) {
-                await api.put(`/ventas/${editingPendingId}`, saleData);
+                const putRes = await api.put(`/ventas/${editingPendingId}`, saleData, { silent: true, timeout: PENDING_SAVE_TIMEOUT_MS });
+                broadcastPendingUpdate(editingPendingId, putRes.data?.version ?? null);
+                notifyEditingReleasedInSiblingTab(editingPendingId);
                 toast.success("Pedido pendiente actualizado exitosamente.");
                 isRedirectingRef.current = true;
                 navigate('/cobros-y-pedidos', { state: { highlightedSaleId: editingPendingId } });
             } else {
-                await api.post('/ventas/pendientes', saleData);
+                await api.post('/ventas/pendientes', saleData, { silent: true, timeout: PENDING_SAVE_TIMEOUT_MS });
                 toast.success("Pedido guardado como pendiente exitosamente.");
                 handleNewSale();
             }
         } catch (error) {
-            console.error("Pending Sale Error:", error);
-            const msg = error.response?.data?.message;
+            logger.error('[VentaPage::executeSaveAsPending]', { error, editingPendingId, cartVersion });
+            const handled = await probePendingConflictOnError(error, editingPendingId);
+            if (handled) return;
+
+            const msg = error.response?.data?.message
+                || (error.code === 'ECONNABORTED'
+                    ? 'La solicitud excedió el tiempo de espera. Verifique en Cobros y Pedidos si el cambio se guardó.'
+                    : error.message);
             if (msg) toast.error(msg);
         } finally {
             if (isMounted.current) {
                 isSubmittingRef.current = false;
                 setIsSubmitting(false);
                 setPendingAction(null); // Always clear intent after execution
+                pendingClientOverrideRef.current = null;
             }
         }
     };
 
+    /**
+     * Flushes un-blurred quantities, runs the stock pre-check on that synchronous snapshot and
+     * either opens the StockWarningModal (preserving any client override) or saves the pending sale.
+     */
+    const runPendingSavePipeline = async (overrideClientId, overrideClientName) => {
+        const { flushedCartItems } = flushLocalQtyValuesAndSnapshot();
+        const issues = checkStockAvailability(flushedCartItems);
+        if (issues.length > 0) {
+            pendingClientOverrideRef.current = overrideClientId !== undefined
+                ? { overrideClientId, overrideClientName }
+                : null;
+            setPendingAction('SAVE_PENDING'); // Stamp intent before showing modal
+            setAffectedProducts(issues);
+            setShowStockModal(true);
+            return;
+        }
+        await executeSaveAsPending(overrideClientId, overrideClientName, { cartItemsOverride: flushedCartItems });
+    };
+
     const handleSaveAsPending = async () => {
-        if (isSubmittingRef.current) return;
+        if (isSubmittingRef.current || isSubmitting || isReloadingRef.current || isReloadingPending) return;
 
         if (!cartItems || cartItems.length === 0) {
             toast.error("El carrito está vacío");
@@ -572,34 +894,45 @@ export default function VentaPage() {
             return;
         }
 
-        // Sync any un-blurred inputs BEFORE checking stock!
-        let hasPendingSync = false;
-        Object.keys(localQtyValues).forEach(id => {
-            const raw = localQtyValues[id];
-            if (raw !== undefined) {
-                const val = parseInt(raw, 10);
-                if (!isNaN(val) && val >= 1) {
-                    updateQuantity(Number(id), val);
-                    hasPendingSync = true;
+        await runPendingSavePipeline();
+    };
+
+    const handleClientRenameAndSave = async () => {
+        if (isSubmittingRef.current || isSubmitting || isReloadingRef.current || isReloadingPending) return;
+        isSubmittingRef.current = true;
+        setIsSubmitting(true);
+        try {
+            await api.put(`/clientes/${initialClientId}/nombre`, { nombre: clientName }, { silent: true });
+            if (!isMounted.current) return;
+            const renamedTrimmed = clientName.trim();
+            // Keep initialClientName in sync with the committed DB rename so cancelling a later modal does not re-open ClientChangeModal
+            setInitialClientName(renamedTrimmed);
+            setAvailableClients(prev => prev.map(c =>
+                c.id === initialClientId ? { ...c, nombre: renamedTrimmed } : c
+            ));
+            try {
+                const clientsRes = await api.get('/clientes', { silent: true });
+                if (!isMounted.current) return;
+                if (Array.isArray(clientsRes.data) && clientsRes.data.length > 0) {
+                    setAvailableClients(clientsRes.data);
                 }
+            } catch (refreshErr) {
+                logger.warn('[VentaPage::ClientChangeModal::refreshClients]', { error: refreshErr });
             }
-        });
-
-        if (hasPendingSync) {
-            setLocalQtyValues({}); // Clear the buffer
-            setTimeout(() => handleSaveAsPending(), 0); // Retry after React state propagates
-            return;
+            if (!isMounted.current) return;
+            // Close the modal and release the submit lock BEFORE the save pipeline re-acquires it
+            setShowClientChangeModal(false);
+            isSubmittingRef.current = false;
+            setIsSubmitting(false);
+            await runPendingSavePipeline(initialClientId, clientName);
+        } catch (error) {
+            logger.error('[VentaPage::ClientChangeModal::onOption1]', { error, initialClientId });
+            if (isMounted.current) {
+                isSubmittingRef.current = false;
+                setIsSubmitting(false);
+            }
+            toast.error(error.response?.data?.message || "Error al actualizar el nombre del cliente");
         }
-
-        const issues = checkStockAvailability();
-        if (issues.length > 0) {
-            setPendingAction('SAVE_PENDING'); // Stamp intent before showing modal
-            setAffectedProducts(issues);
-            setShowStockModal(true);
-            return;
-        }
-
-        await executeSaveAsPending();
     };
 
     // New Handler for Reset
@@ -615,7 +948,7 @@ export default function VentaPage() {
         try {
             await printVentaOrDeudaReceipt(lastSale.id, { methods: paymentMethods });
         } catch (error) {
-            console.error('Error generating receipt PDF:', error);
+            logger.error('[VentaPage::handlePrintReceipt]', { error });
             toast.error('Error al generar el PDF del comprobante');
         } finally {
             isPrintingRef.current = false;
@@ -630,7 +963,7 @@ export default function VentaPage() {
                 const res = await api.get('/ventas/metodos-pago');
                 if (isMounted.current) setPaymentMethods(res.data);
             } catch (error) {
-                console.error("Error fetching payment methods:", error);
+                logger.error('[VentaPage::fetchPaymentMethods]', { error });
                 // toast.error("Error al cargar métodos de pago");
             }
         };
@@ -652,7 +985,7 @@ export default function VentaPage() {
                     setProducts(groupProducts(response.data.content || []));
                 }
             } catch (error) {
-                console.error("Error fetching products:", error);
+                logger.error('[VentaPage::fetchProducts]', { error });
                 // toast.error handled by interceptor if any
             } finally {
                 if (isMounted.current) setLoading(false);
@@ -958,11 +1291,12 @@ export default function VentaPage() {
     // CRITICAL EXCEPTION: Discount fields are intentionally excluded (empty discount = $0, which is valid).
     const hasInvalidQty = cartItems.some(item => {
         const localVal = localQtyValues[item.product.id];
-        // If the local buffer has an entry for this item, check if it's empty or zero
+        // If the local buffer has an entry for this item, check against its minimum valid quantity
         if (localVal !== undefined) {
-            return localVal === '' || Number(localVal) <= 0;
+            const minQty = getMinCartItemQuantity(item);
+            return localVal === '' || Number(localVal) < minQty;
         }
-        // No local buffer entry means the cart holds the canonical value (always valid, >= 1)
+        // No local buffer entry means the cart holds the canonical value (always valid)
         return false;
     });
 
@@ -1093,7 +1427,7 @@ export default function VentaPage() {
                                             e.target.select();
                                         }
                                     } catch (error) {
-                                        console.error("Error in instant search on Enter:", error);
+                                        logger.error('[VentaPage::instantSearchOnEnter]', { error });
                                         toast.error("Error al buscar el producto");
                                     } finally {
                                         isEnterSearchingRef.current = false;
@@ -1195,6 +1529,25 @@ export default function VentaPage() {
                         </div>
                     </div>
 
+                    {externalUpdateBanner && editingPendingId && (
+                        <div className="external-update-banner" style={{
+                            display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+                            gap: '12px', padding: '10px 14px', margin: '0 0 10px 0',
+                            backgroundColor: '#fff3cd', border: '1px solid #f0ad4e',
+                            borderRadius: '8px', color: '#664d03', fontSize: '0.92rem'
+                        }}>
+                            <span>⚠️ {externalUpdateBanner.message}</span>
+                            <button
+                                type="button"
+                                className="btn-secondary"
+                                disabled={isReloadingPending || isSubmitting}
+                                onClick={() => reloadPendingSaleFromServer(editingPendingId)}
+                            >
+                                {isReloadingPending ? 'Recargando...' : 'Recargar pedido'}
+                            </button>
+                        </div>
+                    )}
+
                     {/* === INNER SPLIT: Cart List (65%) + Checkout Sidebar (35%) === */}
                     <div className="ticket-body-split">
 
@@ -1227,6 +1580,10 @@ export default function VentaPage() {
                             <div className="cart-items-list" ref={cartListRef}>
                                 {filteredCartItems.map((item, index) => {
                                     const isCartPerfectMatch = cartSearchQuery.trim() && item.product.codigo.toLowerCase() === cartSearchQuery.trim().toLowerCase();
+                                    const minQty = getMinCartItemQuantity(item);
+                                    const hasMultipleSubItems = Boolean(item.subItems && item.subItems.length > 1);
+                                    const localVal = localQtyValues[item.product.id];
+                                    const isLocalBelowMin = localVal !== undefined && (localVal === '' || Number(localVal) < minQty);
                                     return (
                                         <div key={item.product.id || index} className={`cart-item ${item.quantity > item.product.cantidadStock ? 'stock-warning-row' : ''} ${isCartPerfectMatch ? 'perfect-match-highlight' : ''}`}>
                                             {/* Row 1: Product Name & Code, and Discount */}
@@ -1237,38 +1594,52 @@ export default function VentaPage() {
                                                 <small className="product-code-label">{item.product.codigo}</small>
                                                 <div className="item-discount">
                                                     <label>Desc. Producto</label>
-                                                    <div className="discount-inputs-row">
-                                                        <input
-                                                            type="text"
-                                                            inputMode="decimal" min="0" step="0.01"
-                                                            value={item.unitPrice > 0 && item.discount > 0 ? ((item.discount / item.unitPrice) * 100).toFixed(2).replace(/\.00$/, '') : ''}
-                                                            onChange={(e) => {
-                                                                const val = enforceMoneyFormat(e.target.value);
-                                                                const perc = parseFloat(val) || 0;
-                                                                const absDiscount = item.unitPrice * (perc / 100);
-                                                                updateItemDiscount(item.product.id, absDiscount.toFixed(2));
+                                                    {hasMultipleSubItems ? (
+                                                        <button
+                                                            type="button"
+                                                            className="split-discount-edit-btn"
+                                                            onClick={() => {
+                                                                setConfigModalItem(item);
+                                                                setConfigModalOpen(true);
                                                             }}
-                                                            onKeyDown={blockNonNumericKeys}
-                                                            onPaste={sanitizeNumericPaste}
-                                                            placeholder="%"
-                                                            className="discount-input percentage-input"
-                                                            title="Descuento en %"
-                                                        />
-                                                        <input
-                                                            type="text"
-                                                            inputMode="decimal" min="0" step="0.01"
-                                                            value={item.discount || ''}
-                                                            onChange={(e) => {
-                                                                const val = enforceMoneyFormat(e.target.value);
-                                                                updateItemDiscount(item.product.id, val);
-                                                            }}
-                                                            onKeyDown={blockNonNumericKeys}
-                                                            onPaste={sanitizeNumericPaste}
-                                                            placeholder="$0"
-                                                            className="discount-input absolute-input"
-                                                            title="Descuento en $"
-                                                        />
-                                                    </div>
+                                                            title={SPLIT_DISCOUNT_LOCKED_TITLE}
+                                                        >
+                                                            ⚙️ Ver/Editar por unidad
+                                                        </button>
+                                                    ) : (
+                                                        <div className="discount-inputs-row">
+                                                            <input
+                                                                type="text"
+                                                                inputMode="decimal" min="0" step="0.01"
+                                                                value={item.unitPrice > 0 && item.discount > 0 ? ((item.discount / item.unitPrice) * 100).toFixed(2).replace(/\.00$/, '') : ''}
+                                                                onChange={(e) => {
+                                                                    const val = enforceMoneyFormat(e.target.value);
+                                                                    const perc = parseFloat(val) || 0;
+                                                                    const absDiscount = item.unitPrice * (perc / 100);
+                                                                    updateItemDiscount(item.product.id, absDiscount.toFixed(2));
+                                                                }}
+                                                                onKeyDown={blockNonNumericKeys}
+                                                                onPaste={sanitizeNumericPaste}
+                                                                placeholder="%"
+                                                                className="discount-input percentage-input"
+                                                                title="Descuento en %"
+                                                            />
+                                                            <input
+                                                                type="text"
+                                                                inputMode="decimal" min="0" step="0.01"
+                                                                value={item.discount || ''}
+                                                                onChange={(e) => {
+                                                                    const val = enforceMoneyFormat(e.target.value);
+                                                                    updateItemDiscount(item.product.id, val);
+                                                                }}
+                                                                onKeyDown={blockNonNumericKeys}
+                                                                onPaste={sanitizeNumericPaste}
+                                                                placeholder="$0"
+                                                                className="discount-input absolute-input"
+                                                                title="Descuento en $"
+                                                            />
+                                                        </div>
+                                                    )}
                                                 </div>
                                             </div>
                                             {/* Row 2: Price, Qty Controls, Total, Remove */}
@@ -1285,25 +1656,19 @@ export default function VentaPage() {
                                                     ⚙️
                                                 </button>
                                                 <div className="cart-item-qty">
-                                                    {/* Req 1: [-] button disabled when local display value is empty/0 */}
+                                                    {/* Req 1: [-] button disabled when display value is invalid or already at minQty */}
                                                     <button
                                                         className="qty-btn"
                                                         disabled={
-                                                            (localQtyValues[item.product.id] !== undefined &&
-                                                                (localQtyValues[item.product.id] === '' || Number(localQtyValues[item.product.id]) <= 1)) ||
-                                                            item.quantity <= 1
+                                                            (localVal !== undefined && (localVal === '' || Number(localVal) <= minQty)) ||
+                                                            item.quantity <= minQty
                                                         }
                                                         onClick={() => {
                                                             const result = updateQuantity(item.product.id, item.quantity - 1);
                                                             if (result === 'zero_blocked') {
                                                                 toast('Para eliminar producto tocar su botón ×', { icon: 'ℹ️', duration: 2000 });
-                                                            } else {
-                                                                // Sync local buffer with new valid value
-                                                                setLocalQtyValues(prev => {
-                                                                    const next = { ...prev };
-                                                                    delete next[item.product.id];
-                                                                    return next;
-                                                                });
+                                                            } else if (result === 'ok') {
+                                                                clearLocalQtyAndWarning(item.product.id);
                                                             }
                                                         }}
                                                     >-</button>
@@ -1311,77 +1676,57 @@ export default function VentaPage() {
                                                         type="text"
                                                         inputMode="numeric" min="0" step="1"
                                                         className="qty-input"
-                                                        // Req 1: Use localQtyValues as display buffer so empty string can be shown while editing.
-                                                        // item.quantity (always >= 1) is only used when no local override exists.
-                                                        value={localQtyValues[item.product.id] !== undefined
-                                                            ? localQtyValues[item.product.id]
-                                                            : item.quantity
-                                                        }
+                                                        value={localVal !== undefined ? localVal : item.quantity}
                                                         onChange={(e) => {
                                                             const raw = e.target.value.replace(/[^0-9]/g, '');
                                                             if (raw === '') {
-                                                                // Req 1: Store empty string locally — do NOT force a value while editing.
-                                                                // hasInvalidQty detects this via localQtyValues and blocks action buttons.
                                                                 setLocalQtyValues(prev => ({ ...prev, [item.product.id]: '' }));
+                                                                return;
+                                                            }
+                                                            const val = parseInt(raw, 10);
+                                                            if (!isNaN(val) && val >= minQty) {
+                                                                updateQuantity(item.product.id, val);
+                                                                clearLocalQtyAndWarning(item.product.id);
                                                             } else {
-                                                                const val = parseInt(raw, 10);
-                                                                if (!isNaN(val) && val >= 1) {
-                                                                    updateQuantity(item.product.id, val);
-                                                                    // Clear local buffer once a valid int is committed
-                                                                    setLocalQtyValues(prev => {
-                                                                        const next = { ...prev };
-                                                                        delete next[item.product.id];
-                                                                        return next;
-                                                                    });
-                                                                }
+                                                                // Preserve raw string while below minQty so hasInvalidQty blocks submit until corrected
+                                                                setLocalQtyValues(prev => ({ ...prev, [item.product.id]: raw }));
                                                             }
                                                         }}
                                                         onBlur={(e) => {
-                                                            // Req 1: On blur, show a non-disruptive warning ONLY if the field remains invalid.
-                                                            // We do NOT auto-revert to 1 — the user must correct it manually.
                                                             const val = e.target.value;
-                                                            if (!val || parseInt(val, 10) <= 0) {
+                                                            if (!val || parseInt(val, 10) < minQty) {
                                                                 setLastInvalidFieldId(item.product.id);
                                                             } else {
-                                                                // Field is valid: clear any warning for this item
-                                                                setLastInvalidFieldId(prev => prev === item.product.id ? null : prev);
-                                                                // Also clear local buffer if a valid value was committed
-                                                                setLocalQtyValues(prev => {
-                                                                    const next = { ...prev };
-                                                                    delete next[item.product.id];
-                                                                    return next;
-                                                                });
+                                                                clearLocalQtyAndWarning(item.product.id);
                                                             }
                                                         }}
                                                         onKeyDown={blockNonIntegerKeys}
                                                         onPaste={sanitizeIntegerPaste}
                                                     />
-                                                    {/* Req 1: [+] button disabled when local display value is empty/zero */}
+                                                    {/* Req 1: [+] button disabled when local display value is invalid/below minQty */}
                                                     <button
                                                         className="qty-btn"
-                                                        disabled={
-                                                            localQtyValues[item.product.id] !== undefined &&
-                                                            (localQtyValues[item.product.id] === '' || Number(localQtyValues[item.product.id]) <= 0)
-                                                        }
+                                                        disabled={isLocalBelowMin}
                                                         onClick={() => {
                                                             updateQuantity(item.product.id, item.quantity + 1);
-                                                            // Sync local buffer
-                                                            setLocalQtyValues(prev => {
-                                                                const next = { ...prev };
-                                                                delete next[item.product.id];
-                                                                return next;
-                                                            });
+                                                            clearLocalQtyAndWarning(item.product.id);
                                                         }}
                                                     >+</button>
                                                 </div>
-                                                <span className="cart-item-total">{formatCurrency((Math.max(0, item.unitPrice - (item.discount || 0))) * item.quantity)}</span>
-                                                <button className="remove-btn-new" onClick={() => removeFromCart(item.product.id)}>×</button>
+                                                <span className="cart-item-total">{formatCurrency(calculateCartItemSubtotal(item))}</span>
+                                                <button
+                                                    className="remove-btn-new"
+                                                    onClick={() => {
+                                                        removeFromCart(item.product.id);
+                                                        clearLocalQtyAndWarning(item.product.id);
+                                                    }}
+                                                >×</button>
                                             </div>
-                                            {/* Req 1: Non-disruptive warning — only shown under the LAST field that was blurred invalid.
-                                        Appears after blur (onBlur), NOT while typing. Prevents flashing alerts mid-edit. */}
                                             {lastInvalidFieldId === item.product.id && (
                                                 <small className="qty-invalid-warning">
-                                                    Para continuar operacion, ingrese valor mayor a 0
+                                                    {minQty > 1
+                                                        ? `Cantidad mínima: ${minQty} (variantes configuradas en ⚙️)`
+                                                        : 'Para continuar operacion, ingrese valor mayor a 0'}
                                                 </small>
                                             )}
                                         </div>
@@ -1396,6 +1741,18 @@ export default function VentaPage() {
 
                             {/* PAYMENT STACK */}
                             <div className="payment-section">
+                                {paymentUpdateNotice && editingPendingId && (
+                                    <div className="payment-update-notice" role="status">
+                                        <span>💳 {paymentUpdateNotice}</span>
+                                        <button
+                                            type="button"
+                                            className="payment-update-dismiss-btn"
+                                            onClick={() => setPaymentUpdateNotice(null)}
+                                        >
+                                            Entendido
+                                        </button>
+                                    </div>
+                                )}
                                 <div className="payment-stack" ref={paymentStackRef}>
                                     {payments.map((p) => (
                                         <div key={p._internalId} className="payment-item">
@@ -1535,16 +1892,16 @@ export default function VentaPage() {
                                    Discount fields are explicitly excluded from this check per business rules. */}
                                     <button
                                         className="pay-btn btn-finalize"
-                                        disabled={!!editingPendingId || cartItems.length === 0 || payments.length === 0 || !clientName.trim() || isSubmitting || totals.isOverpaid || hasInvalidQty}
+                                        disabled={!!editingPendingId || cartItems.length === 0 || payments.length === 0 || !clientName.trim() || isSubmitting || isReloadingPending || totals.isOverpaid || hasInvalidQty}
                                         onClick={handlePrePaymentCheck}
                                         tabIndex="10"
                                     >
                                         {isSubmitting ? "PROCESANDO..." : "FINALIZAR"}
                                     </button>
-                                    {/* Req 1: GUARDAR PENDIENTE also blocked when any qty is invalid */}
+                                    {/* Req 1: GUARDAR PENDIENTE also blocked when any qty is invalid or while reloading */}
                                     <button
                                         className="pay-btn btn-pending"
-                                        disabled={cartItems.length === 0 || !clientName.trim() || isSubmitting || hasInvalidQty}
+                                        disabled={cartItems.length === 0 || !clientName.trim() || isSubmitting || isReloadingPending || hasInvalidQty}
                                         onClick={handleSaveAsPending}
                                         tabIndex="11"
                                     >
@@ -1581,17 +1938,21 @@ export default function VentaPage() {
                     onClose={() => {
                         setShowStockModal(false);
                         setPendingAction(null); // Clear intent on cancel to prevent state leakage
+                        pendingClientOverrideRef.current = null;
                     }}
                     onContinue={() => {
                         setShowStockModal(false);
                         // Branch on the original intent: prevents "Ignorar y Continuar"
                         // from always triggering a Direct Sale when user intended a Pending Save.
                         const action = pendingAction;
+                        const clientOverride = pendingClientOverrideRef.current;
                         setPendingAction(null); // Clear before async call
+                        pendingClientOverrideRef.current = null;
                         // Set a small timeout to allow state to settle before next operation
                         setTimeout(() => {
+                            if (isSubmittingRef.current || isSubmitting || isReloadingRef.current || isReloadingPending) return;
                             if (action === 'SAVE_PENDING') {
-                                executeSaveAsPending();
+                                executeSaveAsPending(clientOverride?.overrideClientId, clientOverride?.overrideClientName);
                             } else {
                                 // Default / 'FINALIZE': run debt check then finalize
                                 const totalPaid = payments.reduce((sum, p) => sum + p.amount, 0);
@@ -1602,7 +1963,7 @@ export default function VentaPage() {
                                     handleFinalizeSale();
                                 }
                             }
-                        }, 50);
+                        }, STOCK_MODAL_CONTINUE_DELAY_MS);
                     }}
                     onStockCorrected={handleStockCorrected}
                 />
@@ -1615,7 +1976,7 @@ export default function VentaPage() {
                     confirmText="Confirmar Venta"
                     cancelText="Cancelar"
                     isWarning={true}
-                    onConfirm={handleFinalizeSale}
+                    onConfirm={() => handleFinalizeSale()}
                     onCancel={() => setShowDebtModal(false)}
                 />
             )}
@@ -1647,11 +2008,13 @@ export default function VentaPage() {
 
             {configModalOpen && configModalItem && (
                 <ProductConfigModal
+                    key={configModalItem.product.id}
                     isOpen={configModalOpen}
                     onClose={() => setConfigModalOpen(false)}
                     item={configModalItem}
                     onSave={(productId, subItems) => {
                         updateItemSubItems(productId, subItems);
+                        clearLocalQtyAndWarning(productId);
                         setConfigModalOpen(false);
                     }}
                 />
@@ -1663,30 +2026,50 @@ export default function VentaPage() {
                 initialName={initialClientName}
                 newName={clientName}
                 isSubmitting={isSubmitting}
-                onOption1={async () => {
-                    if (isSubmitting) return;
-                    try {
-                        setIsSubmitting(true);
-                        await api.put(`/clientes/${initialClientId}/nombre`, { nombre: clientName });
-                        await executeSaveAsPending(initialClientId, clientName);
-                        setShowClientChangeModal(false);
-                    } catch (error) {
-                        toast.error(error.response?.data?.message || "Error al actualizar el nombre del cliente");
-                        setIsSubmitting(false);
-                    }
-                }}
+                onOption1={handleClientRenameAndSave}
                 onOption2={() => {
-                    if (isSubmitting) return;
+                    if (isSubmittingRef.current || isSubmitting || isReloadingRef.current || isReloadingPending) return;
                     setShowClientChangeModal(false);
-                    executeSaveAsPending();
+                    runPendingSavePipeline();
                 }}
                 onOption3={() => {
-                    if (isSubmitting) return;
+                    if (isSubmittingRef.current || isSubmitting || isReloadingRef.current || isReloadingPending) return;
                     setClientName(initialClientName);
                     setShowClientChangeModal(false);
-                    executeSaveAsPending(initialClientId, initialClientName);
+                    runPendingSavePipeline(initialClientId, initialClientName);
                 }}
             />
+
+            {pendingConflictModal && (
+                <ConfirmationModal
+                    title={pendingConflictModal.kind === 'TIMEOUT_SAVED'
+                        ? 'Pedido Guardado en el Servidor'
+                        : 'Conflicto de Versión Detectado'}
+                    message={pendingConflictModal.message}
+                    confirmText={pendingConflictModal.kind === 'TIMEOUT_SAVED'
+                        ? 'Ir a Cobros y Pedidos'
+                        : 'Recargar pedido actual'}
+                    cancelText="Seguir revisando mis cambios"
+                    thirdOptionText={pendingConflictModal.kind === 'TIMEOUT_SAVED'
+                        ? 'Recargar pedido aquí'
+                        : undefined}
+                    isWarning={pendingConflictModal.kind !== 'TIMEOUT_SAVED'}
+                    isSubmitting={isReloadingPending}
+                    onConfirm={async () => {
+                        if (pendingConflictModal.kind === 'TIMEOUT_SAVED') {
+                            setPendingConflictModal(null);
+                            isRedirectingRef.current = true;
+                            navigate('/cobros-y-pedidos', { state: { highlightedSaleId: editingPendingId } });
+                        } else {
+                            await reloadPendingSaleFromServer(editingPendingId);
+                        }
+                    }}
+                    onThirdOption={pendingConflictModal.kind === 'TIMEOUT_SAVED'
+                        ? () => reloadPendingSaleFromServer(editingPendingId)
+                        : undefined}
+                    onCancel={() => setPendingConflictModal(null)}
+                />
+            )}
 
         </>
     );

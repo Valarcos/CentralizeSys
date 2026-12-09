@@ -122,6 +122,29 @@ class ProductRepositoryTest extends BaseIntegrationTest {
     }
 
     @Test
+    @DisplayName("findAllByIdIncludingInactive loads active and soft-deleted products in one query, whereas findAllById hides the inactive one")
+    void findAllByIdIncludingInactive_LoadsActiveAndInactive() {
+        Long activeId = createTestProduct("INC-ACTIVE", 100.0, 5L);
+        Long deletedId = createTestProduct("INC-DELETED", 100.0, 5L);
+        productRepository.deleteById(deletedId);
+
+        List<Product> including = productRepository.findAllByIdIncludingInactive(List.of(activeId, deletedId));
+        List<Product> activeOnly = productRepository.findAllById(List.of(activeId, deletedId));
+
+        assertThat(including).extracting(Product::getId).containsExactlyInAnyOrder(activeId, deletedId);
+        assertThat(including).filteredOn(p -> p.getId().equals(deletedId)).allMatch(p -> !p.isActivo());
+        assertThat(activeOnly).extracting(Product::getId).containsExactly(activeId);
+    }
+
+    @Test
+    @DisplayName("findAllByIdIncludingInactive returns empty list for null, empty or unknown ids")
+    void findAllByIdIncludingInactive_HandlesNullEmptyAndUnknown() {
+        assertThat(productRepository.findAllByIdIncludingInactive(null)).isEmpty();
+        assertThat(productRepository.findAllByIdIncludingInactive(List.of())).isEmpty();
+        assertThat(productRepository.findAllByIdIncludingInactive(List.of(Long.MAX_VALUE))).isEmpty();
+    }
+
+    @Test
     @DisplayName("Search returns matching products")
     void search_ReturnsMatches() {
         // Create first product via helper

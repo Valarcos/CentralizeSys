@@ -3,8 +3,29 @@ import toast from 'react-hot-toast';
 import './ProductConfigModal.css';
 import { blockNonNumericKeys, sanitizeNumericPaste, enforceMoneyFormat } from '../utils/numericInput';
 
+const roundMoney = (val) => Math.round((Number(val) || 0) * 100) / 100;
+
+const formatInputNumber = (val, { blankIfZero = true } = {}) => {
+    const num = Number(val) || 0;
+    if (blankIfZero && num <= 0) return '';
+    return num.toFixed(2).replace(/\.?0+$/, '');
+};
+
+function buildInitialSubItems(item) {
+    if (!item) return [];
+    if (item.subItems && item.subItems.length > 0) {
+        return item.subItems.map(sub => ({ ...sub }));
+    }
+    return [{
+        quantity: item.quantity,
+        discount: item.discount || 0,
+        reason: ''
+    }];
+}
+
 export default function ProductConfigModal({ isOpen, onClose, onSave, item }) {
-    const [subItems, setSubItems] = useState([]);
+    const [subItems, setSubItems] = useState(() => buildInitialSubItems(item));
+    const [editingField, setEditingField] = useState(null);
     const modalRef = useRef(null);
     const listRef = useRef(null);
     const lastPriceRef = useRef(null);
@@ -15,20 +36,6 @@ export default function ProductConfigModal({ isOpen, onClose, onSave, item }) {
             listRef.current.scrollTop = listRef.current.scrollHeight;
         }
     }, [subItems.length]);
-
-    useEffect(() => {
-        if (isOpen && item) {
-            if (item.subItems && item.subItems.length > 0) {
-                setSubItems([...item.subItems]);
-            } else {
-                setSubItems([{
-                    quantity: item.quantity,
-                    discount: item.discount || 0,
-                    reason: ''
-                }]);
-            }
-        }
-    }, [isOpen, item]);
 
     // Focus Trap
     useEffect(() => {
@@ -70,12 +77,13 @@ export default function ProductConfigModal({ isOpen, onClose, onSave, item }) {
     const basePrice = item.unitPrice;
 
     const handleAddRow = () => {
-        const newSubItems = [...subItems];
-        // Ensure default row has at least 1 item to give
-        if (newSubItems[0].quantity > 0) {
-            newSubItems[0].quantity -= 1;
-            newSubItems.push({ quantity: 1, discount: 0, reason: '' });
-            setSubItems(newSubItems);
+        setEditingField(null);
+        if (subItems[0].quantity > 0) {
+            const next = subItems.map((sub, i) => (
+                i === 0 ? { ...sub, quantity: sub.quantity - 1 } : { ...sub }
+            ));
+            next.push({ quantity: 1, discount: 0, reason: '' });
+            setSubItems(next);
 
             setTimeout(() => {
                 if (lastPriceRef.current) {
@@ -90,49 +98,62 @@ export default function ProductConfigModal({ isOpen, onClose, onSave, item }) {
 
     const handleRemoveRow = (index) => {
         if (index === 0) return; // Cannot remove default row
-        const newSubItems = [...subItems];
-        const removedQty = newSubItems[index].quantity;
-        newSubItems[0].quantity += removedQty;
-        newSubItems.splice(index, 1);
-        setSubItems(newSubItems);
+        setEditingField(null);
+        const removedQty = subItems[index].quantity;
+        const next = subItems
+            .map((sub, i) => (i === 0 ? { ...sub, quantity: sub.quantity + removedQty } : { ...sub }))
+            .filter((_, i) => i !== index);
+        setSubItems(next);
     };
 
     const handleQtyChange = (index, value) => {
         const val = parseInt(value, 10);
-        if (isNaN(val) || val < 1) return;
+        if (isNaN(val) || val < 1 || index === 0) return;
 
-        const newSubItems = [...subItems];
-
-        if (index !== 0) {
-            const diff = val - newSubItems[index].quantity;
-            if (newSubItems[0].quantity - diff < 0) {
-                toast.error("La cantidad supera el total disponible.");
-                return;
-            }
-            newSubItems[0].quantity -= diff;
-        } else {
-            // If user directly edits the default row, we might need to adjust totals,
-            // but the rule is the modal sum must equal totalQuantity.
-            // Better to make default row qty read-only or auto-calculated.
+        const diff = val - subItems[index].quantity;
+        if (subItems[0].quantity - diff < 0) {
+            toast.error("La cantidad supera el total disponible.");
             return;
         }
 
-        newSubItems[index].quantity = val;
-        setSubItems(newSubItems);
+        setSubItems(prev => prev.map((sub, i) => {
+            if (i === 0) return { ...sub, quantity: sub.quantity - diff };
+            if (i === index) return { ...sub, quantity: val };
+            return sub;
+        }));
+    };
+
+    const updateSubItemDiscount = (index, rawDiscount) => {
+        const clamped = roundMoney(Math.min(basePrice, Math.max(0, rawDiscount)));
+        setSubItems(prev => prev.map((sub, i) => (
+            i === index ? { ...sub, discount: clamped } : sub
+        )));
+    };
+
+    const handlePctDiscountChange = (index, value) => {
+        const raw = enforceMoneyFormat(value);
+        setEditingField({ index, field: 'pct', raw });
+        const pct = parseFloat(raw) || 0;
+        updateSubItemDiscount(index, basePrice * (pct / 100));
+    };
+
+    const handleAbsDiscountChange = (index, value) => {
+        const raw = enforceMoneyFormat(value);
+        setEditingField({ index, field: 'abs', raw });
+        updateSubItemDiscount(index, parseFloat(raw) || 0);
     };
 
     const handlePriceChange = (index, value) => {
-        const val = parseFloat(value) || 0;
-        const discount = Math.max(0, basePrice - val);
-        const newSubItems = [...subItems];
-        newSubItems[index].discount = discount;
-        setSubItems(newSubItems);
+        const raw = enforceMoneyFormat(value);
+        setEditingField({ index, field: 'price', raw });
+        const finalPrice = parseFloat(raw) || 0;
+        updateSubItemDiscount(index, basePrice - finalPrice);
     };
 
     const handleReasonChange = (index, value) => {
-        const newSubItems = [...subItems];
-        newSubItems[index].reason = value;
-        setSubItems(newSubItems);
+        setSubItems(prev => prev.map((sub, i) => (
+            i === index ? { ...sub, reason: value } : sub
+        )));
     };
 
     const currentTotalQty = (subItems || []).reduce((acc, curr) => acc + curr.quantity, 0);
@@ -143,6 +164,7 @@ export default function ProductConfigModal({ isOpen, onClose, onSave, item }) {
             toast.error("Las cantidades no coinciden con el total.");
             return;
         }
+        setEditingField(null);
         onSave(item.product.id, subItems);
     };
 
@@ -167,23 +189,67 @@ export default function ProductConfigModal({ isOpen, onClose, onSave, item }) {
 
                     <div className="config-list-header">
                         <span className="col-qty">Cant.</span>
+                        <span className="col-disc-pct">% Desc.</span>
+                        <span className="col-disc-abs">$ Desc.</span>
                         <span className="col-price">Precio Final</span>
                         <span className="col-reason">Razón de Descuento</span>
                         <span className="col-action"></span>
                     </div>
 
                     <div className="config-list-container" ref={listRef}>
-                        {(subItems || []).map((sub, index) => (
+                        {(subItems || []).map((sub, index) => {
+                            const isEditingPct = editingField?.index === index && editingField?.field === 'pct';
+                            const isEditingAbs = editingField?.index === index && editingField?.field === 'abs';
+                            const isEditingPrice = editingField?.index === index && editingField?.field === 'price';
+                            const pctValue = isEditingPct
+                                ? editingField.raw
+                                : (basePrice > 0 ? formatInputNumber((sub.discount / basePrice) * 100) : '');
+                            const absValue = isEditingAbs
+                                ? editingField.raw
+                                : formatInputNumber(sub.discount);
+                            const priceValue = isEditingPrice
+                                ? editingField.raw
+                                : formatInputNumber(Math.max(0, basePrice - (Number(sub.discount) || 0)), { blankIfZero: false });
+
+                            return (
                             <div key={index} className="config-row">
                                 <div className="col-qty">
                                     <input
                                         type="number"
-                                        min="1"
+                                        min={index === 0 ? '0' : '1'}
                                         className="config-qty-input"
                                         value={sub.quantity}
                                         readOnly={index === 0}
                                         onChange={(e) => handleQtyChange(index, e.target.value)}
                                         title={index === 0 ? "Cantidad calculada automáticamente" : "Cantidad"}
+                                    />
+                                </div>
+                                <div className="col-disc-pct">
+                                    <input
+                                        type="text"
+                                        inputMode="decimal"
+                                        className="config-disc-input"
+                                        aria-label={`Descuento porcentaje fila ${index + 1}`}
+                                        placeholder="%"
+                                        value={pctValue}
+                                        onChange={(e) => handlePctDiscountChange(index, e.target.value)}
+                                        onBlur={() => setEditingField(null)}
+                                        onKeyDown={blockNonNumericKeys}
+                                        onPaste={sanitizeNumericPaste}
+                                    />
+                                </div>
+                                <div className="col-disc-abs">
+                                    <input
+                                        type="text"
+                                        inputMode="decimal"
+                                        className="config-disc-input"
+                                        aria-label={`Descuento monto fila ${index + 1}`}
+                                        placeholder="$0"
+                                        value={absValue}
+                                        onChange={(e) => handleAbsDiscountChange(index, e.target.value)}
+                                        onBlur={() => setEditingField(null)}
+                                        onKeyDown={blockNonNumericKeys}
+                                        onPaste={sanitizeNumericPaste}
                                     />
                                 </div>
                                 <div className="col-price">
@@ -193,10 +259,12 @@ export default function ProductConfigModal({ isOpen, onClose, onSave, item }) {
                                             type="text"
                                             inputMode="decimal"
                                             min="0"
+                                            aria-label={`Precio final fila ${index + 1}`}
                                             className="config-price-input"
-                                            value={sub.discount > 0 ? (basePrice - sub.discount).toFixed(2).replace(/\.00$/, '') : basePrice.toFixed(2).replace(/\.00$/, '')}
+                                            value={priceValue}
                                             ref={index === subItems.length - 1 ? lastPriceRef : null}
-                                            onChange={(e) => handlePriceChange(index, enforceMoneyFormat(e.target.value))}
+                                            onChange={(e) => handlePriceChange(index, e.target.value)}
+                                            onBlur={() => setEditingField(null)}
                                             onKeyDown={blockNonNumericKeys}
                                             onPaste={sanitizeNumericPaste}
                                         />
@@ -221,7 +289,8 @@ export default function ProductConfigModal({ isOpen, onClose, onSave, item }) {
                                     )}
                                 </div>
                             </div>
-                        ))}
+                            );
+                        })}
                     </div>
 
                     <button
@@ -234,7 +303,7 @@ export default function ProductConfigModal({ isOpen, onClose, onSave, item }) {
                 </div>
 
                 <div className="config-modal-actions">
-                    <button className="config-cancel-btn" onClick={onClose}>Cancelar</button>
+                    <button className="config-cancel-btn" onClick={() => { setEditingField(null); onClose(); }}>Cancelar</button>
                     <button
                         className="config-confirm-btn"
                         onClick={handleSave}

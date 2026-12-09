@@ -14,11 +14,21 @@ import { blockNonNumericKeys, sanitizeNumericPaste, enforceMoneyFormat } from '.
 import { APP_REVALIDATE_EVENT } from '../utils/appEvents';
 import { getApiErrorMessage } from '../utils/apiError';
 import { isUserInteracting } from '../utils/uiGuards';
+import { logger } from '../utils/logger';
+import {
+    PENDING_SALES_CHANNEL,
+    MSG_PENDING_UPDATED,
+    PENDING_UPDATE_KIND_CART_OR_STATUS,
+    PENDING_UPDATE_KIND_PAYMENT,
+    probeSameBrowserEditingTab,
+    buildEditPresenceUrl
+} from '../utils/pendingSaleActions';
 import './CobrosYPedidosPage.css'; // Dedicated CSS for Pending Sales
 
 // Context-sized for ~4 concurrent users on a GCP e2-small: ~2.6 requests/min company-wide.
 const AUTO_REFRESH_INTERVAL_MS = 90000; // Visibility-aware polling period
 const MIN_AUTO_REFRESH_GAP_MS = 30000;  // Skip an automatic refresh if any fetch finished more recently
+// Same-browser cross-tab channel consumed by VentaPage when a pending sale is being edited
 
 export default function CobrosYPedidosPage() {
     const location = useLocation();
@@ -43,6 +53,17 @@ export default function CobrosYPedidosPage() {
     // CobrarChequesModal state
     const [showCobrarChequesModal, setShowCobrarChequesModal] = useState(false);
     const [cobrarChequesItem, setCobrarChequesItem] = useState(null);
+
+    const broadcastPendingUpdate = useCallback((ventaId, kind = PENDING_UPDATE_KIND_CART_OR_STATUS) => {
+        if (typeof BroadcastChannel === 'undefined' || !ventaId) return;
+        try {
+            const channel = new BroadcastChannel(PENDING_SALES_CHANNEL);
+            channel.postMessage({ type: MSG_PENDING_UPDATED, ventaId: Number(ventaId), kind });
+            channel.close();
+        } catch (err) {
+            logger.warn('[CobrosYPedidosPage::broadcastPendingUpdate]', { err });
+        }
+    }, []);
 
     // Auto-scroll and highlight logic after editing
     useEffect(() => {
@@ -74,6 +95,9 @@ export default function CobrosYPedidosPage() {
     const [viewSale, setViewSale] = useState(null);
     const [viewItemInfo, setViewItemInfo] = useState(null);
     const [isLoadingSale, setIsLoadingSale] = useState(false);
+    const [isOpeningEdit, setIsOpeningEdit] = useState(false);
+    const isOpeningEditRef = useRef(false);
+    const [pendingEditWarning, setPendingEditWarning] = useState(null);
     const [isSubmitting, setIsSubmitting] = useState(false);
     const isSubmittingRef = useRef(false);
     const [isPrinting, setIsPrinting] = useState(false);
@@ -239,11 +263,11 @@ export default function CobrosYPedidosPage() {
     // Mirrors "user is operating" state into a ref (written in an effect, never during render)
     // so the long-lived timer/event subscription below always reads fresh values without re-subscribing.
     useEffect(() => {
-        isBusyRef.current = loading || isSubmitting || isLoadingSale || isPrinting
+        isBusyRef.current = loading || isSubmitting || isLoadingSale || isOpeningEdit || isPrinting
             || showPayModal || showChequeModal || showFinalizeModal || showCobrarChequesModal
-            || Boolean(itemToCancel) || Boolean(viewSale) || Boolean(confirmModalConfig);
-    }, [loading, isSubmitting, isLoadingSale, isPrinting, showPayModal, showChequeModal,
-        showFinalizeModal, showCobrarChequesModal, itemToCancel, viewSale, confirmModalConfig]);
+            || Boolean(itemToCancel) || Boolean(viewSale) || Boolean(confirmModalConfig) || Boolean(pendingEditWarning);
+    }, [loading, isSubmitting, isLoadingSale, isOpeningEdit, isPrinting, showPayModal, showChequeModal,
+        showFinalizeModal, showCobrarChequesModal, itemToCancel, viewSale, confirmModalConfig, pendingEditWarning]);
 
     // Visibility-aware smart polling + global revalidation (event emitted by AppLayout).
     // Guards: any modal open in DOM (.modal-overlay via isUserInteracting), hidden tab, user operating/submitting, and minimum gap.
@@ -462,6 +486,10 @@ export default function CobrosYPedidosPage() {
             return toast.error("No hay cambios para registrar");
         }
 
+        const affectedSaleId = selectedItem?.tipo === 'PEDIDO'
+            ? selectedItem.id_referencia
+            : selectedItem?.venta_id;
+
         try {
             isSubmittingRef.current = true;
             setIsSubmitting(true);
@@ -513,11 +541,14 @@ export default function CobrosYPedidosPage() {
                 }
             }
 
+            broadcastPendingUpdate(affectedSaleId, PENDING_UPDATE_KIND_PAYMENT);
             toast.success("Cambios aplicados exitosamente");
             await fetchItems();
             if (isMounted.current) setShowPayModal(false);
         } catch (error) {
-            console.error(error);
+            logger.error('[CobrosYPedidosPage::handleRegisterPayment]', { error, affectedSaleId });
+            // Earlier steps of the sequence may already have committed: notify open editors too
+            broadcastPendingUpdate(affectedSaleId, PENDING_UPDATE_KIND_PAYMENT);
             // Error handled by global api interceptor
             await fetchItems(); // refresh state to avoid desync
         } finally {
@@ -634,6 +665,7 @@ export default function CobrosYPedidosPage() {
             setFinalizeError(null);
             // silent: the inline banner is the single, in-context feedback (no duplicate toast behind the overlay)
             await api.post(`/ventas/${itemToFinalize.id_referencia}/finalizar`, null, { silent: true });
+            broadcastPendingUpdate(itemToFinalize.id_referencia);
             toast.success("Pedido finalizado con éxito.");
             await fetchItems();
             if (isMounted.current) {
@@ -661,10 +693,11 @@ export default function CobrosYPedidosPage() {
             isSubmittingRef.current = true;
             if (isMounted.current) setIsSubmitting(true);
             await api.post(`/ventas/${itemToCancel.id_referencia}/cancelar`);
+            broadcastPendingUpdate(itemToCancel.id_referencia);
             toast.success("Pedido cancelado exitosamente. Stock retornado.");
             await fetchItems();
         } catch (error) {
-            console.error(error);
+            logger.error('[CobrosYPedidosPage::confirmCancelPedido]', { error, itemToCancel });
             // Error handled by global api interceptor
             await fetchItems();
         } finally {
@@ -678,24 +711,67 @@ export default function CobrosYPedidosPage() {
         }
     };
 
+    const openSaleInEditor = async (saleData) => {
+        await Promise.resolve(api.put(buildEditPresenceUrl(saleData.id), null, { silent: true })).catch(() => {});
+        if (!isMounted.current) return;
+        navigate('/ventas', { state: { pendingSaleToEdit: saleData } });
+    };
+
     const handleEditPedido = async (item) => {
+        if (isOpeningEditRef.current || isSubmittingRef.current) return;
+        isOpeningEditRef.current = true;
+        if (isMounted.current) setIsOpeningEdit(true);
         try {
             toast.loading("Cargando pedido...", { id: "edit-toast" });
-            const [saleRes, pagosRes, chequesRes] = await Promise.all([
+            const [saleRes, pagosRes, chequesRes, presenceRes, openInSiblingTab] = await Promise.all([
                 api.get(`/ventas/${item.id_referencia}`),
                 api.get(`/ventas/${item.id_referencia}/pagos`),
-                api.get(`/alertas/cheques/venta/${item.id_referencia}`)
+                api.get(`/alertas/cheques/venta/${item.id_referencia}`),
+                Promise.resolve(api.get(`/ventas/${item.id_referencia}/edit-presence`, { silent: true }))
+                    .catch(() => ({ data: { activeByOther: false } })),
+                probeSameBrowserEditingTab(item.id_referencia)
             ]);
 
+            if (!isMounted.current) return;
             const saleData = saleRes.data;
+            if (saleData.estado !== 'PENDIENTE') {
+                toast('Este pedido ya fue finalizado o cancelado.', { icon: 'ℹ️', id: 'edit-toast' });
+                await fetchItems();
+                return;
+            }
             saleData.pagos = pagosRes.data;
             saleData.cheques = chequesRes.data;
-
             toast.dismiss("edit-toast");
-            navigate('/ventas', { state: { pendingSaleToEdit: saleData } });
+
+            const presence = presenceRes?.data;
+            if (presence?.activeByOther || openInSiblingTab) {
+                const warningParts = [];
+                if (presence?.activeByOther) {
+                    const userNombre = presence.userNombre || 'Otro usuario';
+                    const formattedSince = formatDate(presence.since) || 'recientemente';
+                    warningParts.push(`El usuario ${userNombre} abrió este pedido para editar (${formattedSince}).`);
+                }
+                if (openInSiblingTab) {
+                    warningParts.push(
+                        presence?.activeByOther
+                            ? 'También tiene este pedido abierto en otra pestaña de este navegador.'
+                            : 'Ya tiene este pedido abierto para editar en otra pestaña de este navegador.'
+                    );
+                }
+                warningParts.push('¿Desea abrirlo de todos modos?');
+                setPendingEditWarning({
+                    saleData,
+                    message: warningParts.join(' ')
+                });
+                return;
+            }
+            await openSaleInEditor(saleData);
         } catch (error) {
-            console.error(error);
+            logger.error('[CobrosYPedidosPage::handleEditPedido]', { error, ventaId: item.id_referencia });
             toast.error("Error al cargar el pedido para editar", { id: "edit-toast" });
+        } finally {
+            isOpeningEditRef.current = false;
+            if (isMounted.current) setIsOpeningEdit(false);
         }
     };
 
@@ -1019,6 +1095,7 @@ export default function CobrosYPedidosPage() {
                                                             className="btn-pay"
                                                             style={{ backgroundColor: '#f59e0b', border: '1px solid #d97706' }}
                                                             onClick={() => handleEditPedido(item)}
+                                                            disabled={isOpeningEdit || isSubmitting}
                                                         >
                                                             ✏️ Editar
                                                         </button>
@@ -1473,7 +1550,12 @@ export default function CobrosYPedidosPage() {
             <CobrarChequesModal
                 isOpen={showCobrarChequesModal}
                 onClose={() => { setShowCobrarChequesModal(false); setCobrarChequesItem(null); }}
-                onSuccess={fetchItems}
+                onSuccess={() => {
+                    const targetVentaId = cobrarChequesItem?.venta_id
+                        || (cobrarChequesItem?.tipo === 'PEDIDO' ? cobrarChequesItem.id_referencia : null);
+                    broadcastPendingUpdate(targetVentaId, PENDING_UPDATE_KIND_PAYMENT);
+                    fetchItems();
+                }}
                 ventaItem={cobrarChequesItem}
                 paymentMethods={paymentMethods}
             />
@@ -1487,6 +1569,22 @@ export default function CobrosYPedidosPage() {
                     isWarning={confirmModalConfig.isWarning ?? true}
                     onConfirm={confirmModalConfig.onConfirm}
                     onCancel={confirmModalConfig.onCancel || (() => setConfirmModalConfig(null))}
+                />
+            )}
+
+            {pendingEditWarning && (
+                <ConfirmationModal
+                    title="⚠️ Pedido en Edición"
+                    message={pendingEditWarning.message}
+                    confirmText="Abrir de todos modos"
+                    cancelText="Cancelar"
+                    isWarning={true}
+                    onConfirm={async () => {
+                        const targetSale = pendingEditWarning.saleData;
+                        setPendingEditWarning(null);
+                        await openSaleInEditor(targetSale);
+                    }}
+                    onCancel={() => setPendingEditWarning(null)}
                 />
             )}
         </div>

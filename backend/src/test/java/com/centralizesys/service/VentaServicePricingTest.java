@@ -17,7 +17,6 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import java.util.List;
-import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -65,7 +64,7 @@ class VentaServicePricingTest {
         item.setCantidad(2L);
         item.setValorDescuento(10.0); // 100 - 10 = 90
 
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(product));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(product));
 
         // Act (Calling package-private method directly)
         var result = ventaService.processItems(List.of(item), TipoVenta.MINORISTA);
@@ -89,7 +88,7 @@ class VentaServicePricingTest {
         item.setCantidad(1L);
         item.setValorDescuento(null); // Should be treated as 0.0
 
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(product));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(product));
 
         // Act
         var result = ventaService.processItems(List.of(item), TipoVenta.MINORISTA);
@@ -110,7 +109,7 @@ class VentaServicePricingTest {
         item.setCantidad(1L);
         item.setValorDescuento(101.0); // Exceeds 100
 
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(product));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(product));
 
         List<VentaRequest.ItemRequest> items = List.of(item);
 
@@ -128,7 +127,7 @@ class VentaServicePricingTest {
         item.setCantidad(1L);
         item.setValorDescuento(-10.0);
 
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(product));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(product));
 
         List<VentaRequest.ItemRequest> items = List.of(item);
 
@@ -153,7 +152,7 @@ class VentaServicePricingTest {
         i1.setCantidad(1L);
         i1.setValorDescuento(0.0);
 
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p1));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p1));
 
         // Act
         var result = ventaService.processItems(List.of(i1), TipoVenta.MINORISTA);
@@ -174,7 +173,7 @@ class VentaServicePricingTest {
         i1.setProductoId(1L);
         i1.setCantidad(2L);
 
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
 
         // Act
         var result = ventaService.processItems(List.of(i1), TipoVenta.MAYORISTA);
@@ -193,7 +192,7 @@ class VentaServicePricingTest {
         // Arrange
         Product p = Product.builder().codigo("A").descripcion("P1").precioCosto(50.0).precioMayorista(80.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
         // Mock stock logic to avoid NPE
         when(stockRepository.findByProductId(anyLong())).thenReturn(List.of());
         when(ventaRepository.saveVenta(any())).thenReturn(1L);
@@ -225,7 +224,7 @@ class VentaServicePricingTest {
         // Arrange
         Product p = Product.builder().codigo("A").descripcion("P1").precioCosto(50.0).precioMayorista(80.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
 
         VentaRequest.ItemRequest item = new VentaRequest.ItemRequest();
         item.setProductoId(1L);
@@ -245,7 +244,7 @@ class VentaServicePricingTest {
         // Arrange
         Product p = Product.builder().codigo("A").descripcion("P1").precioCosto(50.0).precioMayorista(80.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
 
         VentaRequest.ItemRequest item = new VentaRequest.ItemRequest();
         item.setProductoId(1L);
@@ -267,7 +266,7 @@ class VentaServicePricingTest {
         // Arrange
         Product p = Product.builder().codigo("A").descripcion("P1").precioCosto(50.0).precioMayorista(80.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
         when(stockRepository.findByProductId(anyLong())).thenReturn(List.of());
         when(ventaRepository.saveVenta(any())).thenReturn(1L);
         when(ventaRepository.findVendedorNombre(any())).thenReturn("Vendedora Test");
@@ -298,7 +297,7 @@ class VentaServicePricingTest {
         // Arrange: Subtotal=200, Discount=30, Surcharge=10 -> Total = 200 - 30 + 10 = 180
         Product p = Product.builder().codigo("A").descripcion("P1").precioCosto(50.0).precioMayorista(80.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
         when(stockRepository.findByProductId(anyLong())).thenReturn(List.of());
         when(ventaRepository.saveVenta(any())).thenReturn(1L);
         when(ventaRepository.findVendedorNombre(any())).thenReturn("Vendedora Test");
@@ -330,7 +329,7 @@ class VentaServicePricingTest {
         // Arrange
         Product p = Product.builder().codigo("A").descripcion("P1").precioCosto(50.0).precioMayorista(80.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
 
         VentaRequest.ItemRequest item = new VentaRequest.ItemRequest();
         item.setProductoId(1L);
@@ -350,7 +349,7 @@ class VentaServicePricingTest {
         // Arrange: simulates a raw HTTP payload injecting NaN, bypassing frontend validation
         Product p = Product.builder().codigo("A").descripcion("P1").precioCosto(50.0).precioMayorista(80.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
 
         VentaRequest.ItemRequest item = new VentaRequest.ItemRequest();
         item.setProductoId(1L);
@@ -370,7 +369,7 @@ class VentaServicePricingTest {
         // Arrange: simulates a raw HTTP payload injecting Infinity
         Product p = Product.builder().codigo("A").descripcion("P1").precioCosto(50.0).precioMayorista(80.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
 
         VentaRequest.ItemRequest item = new VentaRequest.ItemRequest();
         item.setProductoId(1L);
@@ -390,7 +389,7 @@ class VentaServicePricingTest {
         // Arrange
         Product p = Product.builder().codigo("A").descripcion("P1").precioCosto(50.0).precioMayorista(80.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
 
         VentaRequest.ItemRequest item = new VentaRequest.ItemRequest();
         item.setProductoId(1L);
@@ -410,7 +409,7 @@ class VentaServicePricingTest {
         // Arrange: recargoGlobal omitted from payload (null) - must not throw NPE
         Product p = Product.builder().codigo("A").descripcion("P1").precioCosto(50.0).precioMayorista(80.0).precioMinorista(100.0).build();
         p.setId(1L);
-        when(productRepository.findByIdIncludingInactive(1L)).thenReturn(Optional.of(p));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(p));
         when(stockRepository.findByProductId(anyLong())).thenReturn(List.of());
         when(ventaRepository.saveVenta(any())).thenReturn(1L);
         when(ventaRepository.findVendedorNombre(any())).thenReturn("Vendedora Test");

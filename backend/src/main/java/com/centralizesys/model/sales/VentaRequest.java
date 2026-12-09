@@ -44,6 +44,10 @@ public class VentaRequest {
     // The list of cheques if the sale is paid with cheques
     private List<AlertaChequeRequest> cheques;
 
+    // Explicit payment/cheque IDs removed by the client editor; protects concurrent external payments when non-null
+    private List<Long> removedPagoIds;
+    private List<Long> removedChequeIds;
+
     // Nested static classes for the inner lists
     @Data
     @NoArgsConstructor

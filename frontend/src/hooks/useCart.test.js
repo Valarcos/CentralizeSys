@@ -322,4 +322,178 @@ describe('useCart Hook - Cheque & Payment De-duplication Architecture', () => {
         expect(result.current.totals.totalPaid).toBe(600);
         expect(result.current.totals.isOverpaid).toBe(true);
     });
+
+    it('exposes setCartVersion and defaults undefined/null sale.version to 0', () => {
+        const { result } = renderHook(() => useCart());
+
+        act(() => {
+            result.current.loadCartFromPendingSale({
+                id: 16,
+                clienteNombre: 'Cliente Sin Version',
+                clienteId: 11,
+                tipoVenta: 'MINORISTA',
+                version: undefined,
+                items: [],
+                pagos: [],
+                cheques: []
+            }, mockPaymentMethods);
+        });
+
+        expect(result.current.cartVersion).toBe(0);
+
+        act(() => {
+            result.current.setCartVersion(4);
+        });
+
+        expect(result.current.cartVersion).toBe(4);
+    });
+});
+
+describe('useCart Hook - Split Product Consolidation & subItems Sync', () => {
+    const mockMethods = [{ id: 1, descripcion: 'Efectivo', acronimo: 'E', activo: true }];
+
+    it('consolidates split detalles_venta sharing productoId into one cartItem with subItems and total reserved qty', () => {
+        const { result } = renderHook(() => useCart());
+
+        act(() => {
+            result.current.loadCartFromPendingSale({
+                id: 77,
+                clienteNombre: 'Juan Perez',
+                clienteId: 10,
+                tipoVenta: 'MAYORISTA',
+                version: 2,
+                items: [
+                    {
+                        id: 1,
+                        productoId: 968,
+                        productoCodigo: 'QA-MULTI-01',
+                        productoNombre: 'Producto QA',
+                        cantidad: 2,
+                        precioLista: 80,
+                        precioUnitario: 80,
+                        descuentoValor: 0,
+                        razonDescuento: null
+                    },
+                    {
+                        id: 2,
+                        productoId: 968,
+                        productoCodigo: 'QA-MULTI-01',
+                        productoNombre: 'Producto QA',
+                        cantidad: 1,
+                        precioLista: 80,
+                        precioUnitario: 60,
+                        descuentoValor: 20,
+                        razonDescuento: 'Fallado'
+                    }
+                ],
+                pagos: [],
+                cheques: []
+            }, mockMethods);
+        });
+
+        expect(result.current.cartItems).toHaveLength(1);
+        const item = result.current.cartItems[0];
+        expect(item.quantity).toBe(3);
+        expect(item.originalReservedQuantity).toBe(3);
+        expect(item.subItems).toEqual([
+            { quantity: 2, discount: 0, reason: '' },
+            { quantity: 1, discount: 20, reason: 'Fallado' }
+        ]);
+        expect(result.current.totals.subtotal).toBe(220);
+
+        // Increasing quantity updates subItems[0] while keeping Fallado untouched
+        act(() => {
+            result.current.updateQuantity(968, 5);
+        });
+        expect(result.current.cartItems[0].quantity).toBe(5);
+        expect(result.current.cartItems[0].subItems[0].quantity).toBe(4);
+        expect(result.current.cartItems[0].subItems[1]).toEqual({ quantity: 1, discount: 20, reason: 'Fallado' });
+        expect(result.current.totals.subtotal).toBe(380);
+    });
+
+    it('preserves base zero bucket when all loaded rows have razonDescuento and collapses back on updateItemSubItems', () => {
+        const { result } = renderHook(() => useCart());
+
+        act(() => {
+            result.current.loadCartFromPendingSale({
+                id: 78,
+                clienteNombre: 'Juan Perez',
+                clienteId: 10,
+                tipoVenta: 'MINORISTA',
+                version: 0,
+                items: [
+                    {
+                        id: 1,
+                        productoId: 968,
+                        cantidad: 2,
+                        precioLista: 100,
+                        precioUnitario: 80,
+                        descuentoValor: 20,
+                        razonDescuento: 'Fallado'
+                    }
+                ],
+                pagos: [],
+                cheques: []
+            }, mockMethods);
+        });
+
+        expect(result.current.cartItems[0].subItems).toEqual([
+            { quantity: 0, discount: 0, reason: '' },
+            { quantity: 2, discount: 20, reason: 'Fallado' }
+        ]);
+
+        // Reject shrinking below customizedMinQty (2)
+        act(() => {
+            result.current.updateQuantity(968, 1);
+        });
+        expect(result.current.cartItems[0].quantity).toBe(2);
+
+        // Collapsing back to single un-reasoned row removes subItems
+        act(() => {
+            result.current.updateItemSubItems(968, [{ quantity: 2, discount: 0, reason: '' }]);
+        });
+        expect(result.current.cartItems[0].subItems).toBeUndefined();
+        expect(result.current.cartItems[0].quantity).toBe(2);
+    });
+
+    it('tracks explicit removedPagoIds/removedChequeIds and syncs external payments without overwriting cart items', () => {
+        const { result } = renderHook(() => useCart());
+        const methods = [{ id: 1, descripcion: 'Efectivo' }];
+
+        act(() => {
+            result.current.loadCartFromPendingSale({
+                clienteNombre: 'Marta',
+                clienteId: 10,
+                tipoVenta: 'MINORISTA',
+                version: 1,
+                items: [{ productoId: 1, descripcionSnapshot: 'Prod', precioUnitario: 100, cantidad: 2, descuentoValor: 0 }],
+                pagos: [{ id: 501, metodoPagoId: 1, monto: 50, anulado: false }],
+                cheques: [{ id: 601, monto: 40, estado: 'PENDIENTE', fechaCobro: '2099-12-01' }]
+            }, methods);
+        });
+
+        // Simulate cashier editing quantity and removing persisted payment 501 locally
+        act(() => {
+            result.current.updateQuantity(1, 5);
+            const pagoEntry = result.current.payments.find(p => p.id === 501);
+            result.current.removePaymentMethod(pagoEntry._internalId);
+        });
+        expect(result.current.removedPagoIds).toEqual([501]);
+
+        // External payment 502 arrives while 501 is still on server -> 502 appears, 501 stays removed, qty 5 preserved
+        act(() => {
+            result.current.syncPaymentsFromServer(
+                [
+                    { id: 501, metodoPagoId: 1, monto: 50, anulado: false },
+                    { id: 502, metodoPagoId: 1, monto: 120, anulado: false }
+                ],
+                [{ id: 601, monto: 40, estado: 'PENDIENTE', fechaCobro: '2099-12-01' }],
+                methods
+            );
+        });
+
+        expect(result.current.cartItems[0].quantity).toBe(5);
+        expect(result.current.payments.map(p => p.id)).toEqual([502, 601]);
+        expect(result.current.removedPagoIds).toEqual([501]);
+    });
 });

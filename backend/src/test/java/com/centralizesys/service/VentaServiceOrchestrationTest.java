@@ -13,12 +13,17 @@ import com.centralizesys.repository.DeudoresRepository;
 import com.centralizesys.repository.ProductRepository;
 import com.centralizesys.repository.StockRepository;
 import com.centralizesys.repository.VentaRepository;
+import com.centralizesys.security.CustomUserDetails;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
 
 import java.time.LocalDate;
 import java.util.Collections;
@@ -78,6 +83,11 @@ class VentaServiceOrchestrationTest {
         lenient().when(metodoPagoRepository.findByAcronimo("SALDO")).thenReturn(Optional.of(saldoMethod));
         lenient().when(ventaRepository.lockVentaForUpdate(anyLong(), anyString())).thenReturn(true);
         lenient().when(ventaRepository.lockVentaForPaymentProcessing(anyLong())).thenReturn(true);
+    }
+
+    @AfterEach
+    void clearSecurityContext() {
+        SecurityContextHolder.clearContext();
     }
 
 
@@ -314,7 +324,7 @@ class VentaServiceOrchestrationTest {
 
         when(alertaChequeRepository.findById(chequeId)).thenReturn(Optional.of(cheque));
         when(metodoPagoRepository.findById(metodoPagoId)).thenReturn(Optional.of(metodo));
-        when(ventaRepository.savePagoUnicoReturningId(100L, metodoPagoId, 500.0, authenticatedUserId)).thenReturn(999L);
+        when(ventaRepository.savePagoUnicoReturningId(100L, metodoPagoId, 500.0, authenticatedUserId, Boolean.FALSE, Boolean.TRUE)).thenReturn(999L);
 
         lenient().when(alertaChequeRepository.updateEstadoAndPagoVentaIdAtomic(anyLong(), anyString(), nullable(Long.class), anyString())).thenReturn(1);
 
@@ -322,6 +332,7 @@ class VentaServiceOrchestrationTest {
         ventaService.cobrarCheque(chequeId, metodoPagoId, authenticatedUserId);
 
         // Then: the cheque status must be updated atomically to COBRADO with the new pago ID
+        verify(ventaRepository).savePagoUnicoReturningId(100L, metodoPagoId, 500.0, authenticatedUserId, Boolean.FALSE, Boolean.TRUE);
         verify(alertaChequeRepository).updateEstadoAndPagoVentaIdAtomic(chequeId, "COBRADO", 999L, "PENDIENTE");
         verify(auditoriaService).registrarAccion(eq(authenticatedUserId), eq("COBRO_CHEQUE"), anyString());
     }
@@ -409,7 +420,8 @@ class VentaServiceOrchestrationTest {
         // Act
         assertDoesNotThrow(() -> ventaService.modificarCarrito(99L, request, 1L));
 
-        verify(ventaRepository).updatePendingSaleHeader(99L, 100.0, 0.0, 0.0, 0.0, 999L, "John", "MINORISTA");
+        verify(ventaRepository).updatePendingSaleHeader(
+                99L, new VentaRepository.PendingSaleTotals(100.0, 0.0, 0.0, 0.0), 999L, "John", "MINORISTA");
     }
 
     @Test
@@ -447,7 +459,8 @@ class VentaServiceOrchestrationTest {
 
         // Assert
 
-        verify(ventaRepository).updatePendingSaleHeader(99L, 50.0, 0.0, 0.0, 0.0, 88L, "Changed Client", "MAYORISTA");
+        verify(ventaRepository).updatePendingSaleHeader(
+                99L, new VentaRepository.PendingSaleTotals(50.0, 0.0, 0.0, 0.0), 88L, "Changed Client", "MAYORISTA");
     }
 
     @Test
@@ -511,7 +524,7 @@ class VentaServiceOrchestrationTest {
         verify(ventaRepository, never()).updatePagoAnulado(10L);
 
         // New payment should be saved
-        verify(ventaRepository).savePagoUnico(99L, 1L, 50.0, 1L);
+        verify(ventaRepository).savePagoUnico(99L, 1L, 50.0, 1L, Boolean.TRUE);
     }
 
     @Test
@@ -596,7 +609,7 @@ class VentaServiceOrchestrationTest {
         // Assert: payment with fechaCobro must be routed to alertas_cheques
         verify(alertaChequeRepository).save(any(com.centralizesys.model.cheque.AlertaCheque.class));
         // Must NOT save via the standard cash path
-        verify(ventaRepository, never()).savePagoUnico(anyLong(), anyLong(), anyDouble(), anyLong());
+        verify(ventaRepository, never()).savePagoUnico(anyLong(), anyLong(), anyDouble(), anyLong(), anyBoolean());
         // Audit must still fire
         verify(auditoriaService).registrarAccion(eq(usuarioId), eq("PAGO_PENDIENTE"), anyString());
     }
@@ -626,7 +639,7 @@ class VentaServiceOrchestrationTest {
         ventaService.registrarPago(ventaId, List.of(cashPayment), usuarioId);
 
         // Assert: Must save via standard path
-        verify(ventaRepository).savePagoUnico(ventaId, 1L, 150.0, usuarioId);
+        verify(ventaRepository).savePagoUnico(ventaId, 1L, 150.0, usuarioId, Boolean.TRUE);
         // Must NOT create a cheque alert
         verify(alertaChequeRepository, never()).save(any());
     }
@@ -661,7 +674,7 @@ class VentaServiceOrchestrationTest {
         ventaService.registrarPago(ventaId, List.of(cashPayment, chequePayment), usuarioId);
 
         // Assert: cash goes to pagos_venta
-        verify(ventaRepository).savePagoUnico(ventaId, 1L, 100.0, usuarioId);
+        verify(ventaRepository).savePagoUnico(ventaId, 1L, 100.0, usuarioId, Boolean.TRUE);
         // cheque goes to alertas_cheques
         verify(alertaChequeRepository).save(any(com.centralizesys.model.cheque.AlertaCheque.class));
     }
@@ -720,7 +733,7 @@ class VentaServiceOrchestrationTest {
         // Act & Assert (Relaxed validation)
         assertDoesNotThrow(() -> ventaService.registrarPago(ventaId, List.of(overPayingCash), 5L));
 
-        verify(ventaRepository, times(1)).savePagoUnico(ventaId, 1L, 60.0, 5L);
+        verify(ventaRepository, times(1)).savePagoUnico(ventaId, 1L, 60.0, 5L, Boolean.TRUE);
     }
 
     @Test
@@ -766,7 +779,7 @@ class VentaServiceOrchestrationTest {
 
         when(alertaChequeRepository.findById(chequeId)).thenReturn(Optional.of(cheque));
         when(deudoresRepository.findByVentaId(100L)).thenReturn(Optional.of(mockDeuda));
-        when(deudoresRepository.insertarPagoDeudaReturningId(eq(300L), eq(1L), eq(500.0), anyString(), eq(authenticatedUserId))).thenReturn(999L);
+        when(deudoresRepository.insertarPagoDeudaReturningId(eq(300L), eq(1L), eq(500.0), anyString(), eq(authenticatedUserId), eq(Boolean.TRUE))).thenReturn(999L);
 
         com.centralizesys.model.sales.MetodoPago metodo = new com.centralizesys.model.sales.MetodoPago();
         metodo.setId(metodoPagoId);
@@ -781,7 +794,7 @@ class VentaServiceOrchestrationTest {
         // Assert: ERP Standard - debt was already deducted when cheque was registered;
         // cobrarCheque records the realized pago_deuda and marks cheque COBRADO without double deduction.
         verify(deudoresRepository, never()).deductDeudaAtomic(anyLong(), anyDouble(), anyDouble());
-        verify(deudoresRepository).insertarPagoDeudaReturningId(eq(300L), eq(1L), eq(500.0), anyString(), eq(authenticatedUserId));
+        verify(deudoresRepository).insertarPagoDeudaReturningId(eq(300L), eq(1L), eq(500.0), anyString(), eq(authenticatedUserId), eq(Boolean.TRUE));
         verify(alertaChequeRepository).updateEstadoAndPagoDeudaIdAtomic(eq(chequeId), eq("COBRADO"), eq(999L), anyString());
         verify(auditoriaService).registrarAccion(eq(authenticatedUserId), eq("COBRO_CHEQUE_DEUDA"), anyString());
     }
@@ -861,7 +874,7 @@ class VentaServiceOrchestrationTest {
         pendingSale.setEstado("PENDIENTE");
         pendingSale.setTotalVenta(100.0);
         when(ventaRepository.findById(ventaId)).thenReturn(Optional.of(pendingSale));
-        lenient().when(ventaRepository.updateEstadoAtomic(anyLong(), anyString(), anyString())).thenReturn(1);
+        lenient().when(ventaRepository.updateEstadoWithAnulacionAtomic(anyLong(), anyString(), anyString(), any(), anyString())).thenReturn(1);
 
         // Act
         ventaService.cancelarPendiente(ventaId, authenticatedUserId);
@@ -883,7 +896,7 @@ class VentaServiceOrchestrationTest {
         pendingSale.setClienteId(5L); // Client ID required for Saldo a Favor
         pendingSale.setTotalVenta(100.0);
         when(ventaRepository.findById(ventaId)).thenReturn(Optional.of(pendingSale));
-        lenient().when(ventaRepository.updateEstadoAtomic(anyLong(), anyString(), anyString())).thenReturn(1);
+        lenient().when(ventaRepository.updateEstadoWithAnulacionAtomic(anyLong(), anyString(), anyString(), any(), anyString())).thenReturn(1);
 
         // Mock payment method
         com.centralizesys.model.sales.MetodoPago saldoMethod = new com.centralizesys.model.sales.MetodoPago();
@@ -932,8 +945,9 @@ class VentaServiceOrchestrationTest {
         pagoRequest.setMetodoPagoId(2L); // Trying to use deactivated method
 
         // Act & Assert
+        List<com.centralizesys.model.debt.PagoDeudaRequest> payments = List.of(pagoRequest);
         BusinessRuleException ex = assertThrows(BusinessRuleException.class, () ->
-                ventaService.registrarPago(ventaId, List.of(pagoRequest), authenticatedUserId)
+                ventaService.registrarPago(ventaId, payments, authenticatedUserId)
         );
         assertTrue(ex.getMessage().contains("desactivado"));
     }
@@ -1188,7 +1202,7 @@ class VentaServiceOrchestrationTest {
         });
 
         assertEquals(Constants.ERR_VENTA_CONCURRENT_MODIFICATION, ex.getMessage());
-        verify(ventaRepository, never()).savePagoUnicoReturningId(anyLong(), anyLong(), anyDouble(), anyLong());
+        verify(ventaRepository, never()).savePagoUnicoReturningId(anyLong(), anyLong(), anyDouble(), anyLong(), anyBoolean(), anyBoolean());
     }
 
     @Test
@@ -1230,7 +1244,7 @@ class VentaServiceOrchestrationTest {
         });
 
         assertEquals("El cheque ya fue cobrado o anulado.", ex.getMessage());
-        verify(ventaRepository, never()).savePagoUnicoReturningId(anyLong(), anyLong(), anyDouble(), anyLong());
+        verify(ventaRepository, never()).savePagoUnicoReturningId(anyLong(), anyLong(), anyDouble(), anyLong(), anyBoolean(), anyBoolean());
     }
 
     @Test
@@ -1255,7 +1269,7 @@ class VentaServiceOrchestrationTest {
         });
 
         assertEquals("El método de pago seleccionado no está activo.", ex.getMessage());
-        verify(ventaRepository, never()).savePagoUnicoReturningId(anyLong(), anyLong(), anyDouble(), anyLong());
+        verify(ventaRepository, never()).savePagoUnicoReturningId(anyLong(), anyLong(), anyDouble(), anyLong(), anyBoolean(), anyBoolean());
     }
 
     @Test
@@ -1271,7 +1285,7 @@ class VentaServiceOrchestrationTest {
         );
 
         when(alertaChequeRepository.findById(chequeId)).thenReturn(Optional.of(cheque));
-        when(ventaRepository.savePagoUnicoReturningId(ventaId, metodoPagoId, 500.0, authenticatedUserId)).thenReturn(999L);
+        when(ventaRepository.savePagoUnicoReturningId(ventaId, metodoPagoId, 500.0, authenticatedUserId, Boolean.FALSE, Boolean.TRUE)).thenReturn(999L);
         when(alertaChequeRepository.updateEstadoAndPagoVentaIdAtomic(chequeId, "COBRADO", 999L, "PENDIENTE")).thenReturn(0);
 
         BusinessRuleException ex = assertThrows(BusinessRuleException.class, () -> {
@@ -1640,8 +1654,9 @@ class VentaServiceOrchestrationTest {
         ventaService.modificarCarrito(99L, request, 1L);
 
         // 4 * 100 + 1 * 80 = 480; 480 - 10 + 5 = 475
-        verify(ventaRepository).updatePendingSaleHeader(99L, 475.0, 10.0, 5.0, 0.0, 7L, "John", "MAYORISTA");
-        verify(ventaRepository).savePagoUnico(99L, 1L, 100.0, 1L);
+        verify(ventaRepository).updatePendingSaleHeader(
+                99L, new VentaRepository.PendingSaleTotals(475.0, 10.0, 5.0, 0.0), 7L, "John", "MAYORISTA");
+        verify(ventaRepository).savePagoUnico(99L, 1L, 100.0, 1L, Boolean.TRUE);
 
         org.mockito.ArgumentCaptor<List<DetalleVenta>> captor = org.mockito.ArgumentCaptor.forClass(List.class);
         verify(ventaRepository).saveDetalles(captor.capture());
@@ -1731,7 +1746,8 @@ class VentaServiceOrchestrationTest {
         verifyNoInteractions(clienteRepository, stockRepository, productRepository);
         verify(ventaRepository, never()).marcarDetallesComoAnulados(anyLong());
         verify(ventaRepository, never()).saveDetalles(any());
-        verify(ventaRepository, never()).updatePendingSaleHeader(anyLong(), anyDouble(), anyDouble(), anyDouble(), anyDouble(), any(), any(), anyString());
+        verify(ventaRepository, never()).updatePendingSaleHeader(
+                anyLong(), any(VentaRepository.PendingSaleTotals.class), any(), any(), anyString());
     }
 
     @Test
@@ -1768,7 +1784,32 @@ class VentaServiceOrchestrationTest {
         org.mockito.InOrder inOrder = inOrder(ventaRepository, clienteRepository);
         inOrder.verify(ventaRepository).lockVentaForUpdate(99L, "PENDIENTE");
         inOrder.verify(clienteRepository).save(any(com.centralizesys.model.client.Cliente.class), eq(1L));
-        verify(ventaRepository).updatePendingSaleHeader(99L, 100.0, 0.0, 0.0, 0.0, 55L, "Brand New Client", "MINORISTA");
+        verify(ventaRepository).updatePendingSaleHeader(
+                99L, new VentaRepository.PendingSaleTotals(100.0, 0.0, 0.0, 0.0), 55L, "Brand New Client", "MINORISTA");
+    }
+
+    @Test
+    @DisplayName("modificarCarrito: forwards distinct total, discount, surcharge and saldoGenerado into PendingSaleTotals")
+    void modificarCarrito_ForwardsDistinctTotalsAndSaldoGenerado() {
+        when(ventaRepository.findById(99L)).thenReturn(Optional.of(buildPendingSale(99L, 1)));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(buildProduct(1L)));
+
+        VentaRequest.PagoRequest pago = new VentaRequest.PagoRequest();
+        pago.setMetodoPagoId(1L);
+        pago.setMonto(218.0); // finalTotal (200 - 15 + 7.5 = 192.5) + saldoGenerado (25.5)
+
+        VentaRequest request = new VentaRequest();
+        request.setVersion(1);
+        request.setItems(List.of(buildItem(1L, 2L)));
+        request.setDescuentoGlobal(15.0);
+        request.setRecargoGlobal(7.5);
+        request.setSaldoGenerado(25.5);
+        request.setPagos(List.of(pago));
+
+        ventaService.modificarCarrito(99L, request, 1L);
+
+        verify(ventaRepository).updatePendingSaleHeader(
+                99L, new VentaRepository.PendingSaleTotals(192.5, 15.0, 7.5, 25.5), 7L, "John", "MINORISTA");
     }
 
     @Test
@@ -1963,5 +2004,126 @@ class VentaServiceOrchestrationTest {
 
         verify(ventaRepository).updatePagoAnulado(101L);
         verify(ventaRepository, never()).updatePagoAnulado(102L);
+    }
+
+    @Test
+    @DisplayName("cobrarCheque: sets esSena = true when parent sale is PENDIENTE")
+    void cobrarCheque_PendienteSale_SetsEsSenaTrue() {
+        Long chequeId = 1L;
+        Long metodoPagoId = 1L;
+        Long authenticatedUserId = 2L;
+        Long ventaId = 100L;
+
+        AlertaCheque cheque = new AlertaCheque(
+                chequeId, ventaId, 500.0, LocalDate.now(), "PENDIENTE", null, null
+        );
+        Venta pendingSale = buildPendingSale(ventaId, 0);
+        when(alertaChequeRepository.findById(chequeId)).thenReturn(Optional.of(cheque));
+        when(ventaRepository.findById(ventaId)).thenReturn(Optional.of(pendingSale));
+        when(ventaRepository.savePagoUnicoReturningId(ventaId, metodoPagoId, 500.0, authenticatedUserId, Boolean.TRUE, Boolean.TRUE)).thenReturn(888L);
+        when(alertaChequeRepository.updateEstadoAndPagoVentaIdAtomic(chequeId, "COBRADO", 888L, "PENDIENTE")).thenReturn(1);
+
+        ventaService.cobrarCheque(chequeId, metodoPagoId, authenticatedUserId);
+
+        verify(ventaRepository).savePagoUnicoReturningId(ventaId, metodoPagoId, 500.0, authenticatedUserId, Boolean.TRUE, Boolean.TRUE);
+    }
+
+    @Test
+    @DisplayName("Pattern A: EMPLEADO blocked from cancelling a PENDIENTE order with payments or cheques")
+    void cancelarPendiente_PaidOrder_BlockedForEmpleado_PatternA() {
+        Long ventaId = 99L;
+        Venta pendingSale = buildPendingSale(ventaId, 0);
+        when(ventaRepository.findById(ventaId)).thenReturn(Optional.of(pendingSale));
+        PagoVenta pago = new PagoVenta(1L, ventaId, 1L, 100.0, Constants.nowArt(), false, 1L);
+        when(ventaRepository.findPagosActivosByVentaId(ventaId)).thenReturn(List.of(pago));
+
+        CustomUserDetails emp = new CustomUserDetails(
+                2L, "emp@test.com", "pass", "Empleado",
+                List.of(new SimpleGrantedAuthority("ROLE_EMPLEADO")));
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(emp, null, emp.getAuthorities()));
+
+        BusinessRuleException ex = assertThrows(BusinessRuleException.class,
+                () -> ventaService.cancelarPendiente(ventaId, Constants.REEMBOLSO_EFECTIVO, 2L));
+        assertEquals(Constants.ERR_SUPERVISOR_REQUIRED_PAID_CANCEL, ex.getMessage());
+        verify(ventaRepository, never()).updateEstadoWithAnulacionAtomic(anyLong(), anyString(), anyString(), any(), any());
+    }
+
+    @Test
+    @DisplayName("Pattern A: EMPLEADO blocked from annulling prior-day pending payment via anularPago")
+    void anularPago_PriorDay_BlockedForEmpleado_PatternA() {
+        Long pendingId = 99L;
+        Long pagoId = 10L;
+        Venta pendingSale = buildPendingSale(pendingId, 0);
+        when(ventaRepository.findById(pendingId)).thenReturn(Optional.of(pendingSale));
+
+        PagoVenta priorDayPago = new PagoVenta(pagoId, pendingId, 1L, 200.0, Constants.nowArt().minusDays(1), false, 1L);
+        when(ventaRepository.getMontoPagoActivo(pagoId, pendingId)).thenReturn(200.0);
+        when(ventaRepository.findPagosByVentaId(pendingId)).thenReturn(List.of(priorDayPago));
+        when(alertaChequeRepository.findByPagoVentaId(pagoId)).thenReturn(Optional.empty());
+
+        CustomUserDetails emp = new CustomUserDetails(
+                2L, "emp@test.com", "pass", "Empleado",
+                List.of(new SimpleGrantedAuthority("ROLE_EMPLEADO")));
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(emp, null, emp.getAuthorities()));
+
+        BusinessRuleException ex = assertThrows(BusinessRuleException.class,
+                () -> ventaService.anularPago(pendingId, pagoId, 2L));
+        assertEquals(Constants.ERR_SUPERVISOR_REQUIRED_PRIOR_DAY, ex.getMessage());
+        verify(ventaRepository, never()).updatePagoAnulado(anyLong());
+    }
+
+    @Test
+    @DisplayName("Pattern A: EMPLEADO blocked from removing prior-day payment via modificarCarrito")
+    void modificarCarrito_PriorDayPaymentRemoval_BlockedForEmpleado_PatternA() {
+        Long ventaId = 99L;
+        when(ventaRepository.findById(ventaId)).thenReturn(Optional.of(buildPendingSale(ventaId, 0)));
+        when(productRepository.findAllByIdIncludingInactive(List.of(1L))).thenReturn(List.of(buildProduct(1L)));
+
+        PagoVenta priorDayPago = new PagoVenta(101L, ventaId, 1L, 50.0, Constants.nowArt().minusDays(1), false, 1L);
+        when(ventaRepository.findPagosActivosByVentaId(ventaId)).thenReturn(List.of(priorDayPago));
+
+        CustomUserDetails emp = new CustomUserDetails(
+                2L, "emp@test.com", "pass", "Empleado",
+                List.of(new SimpleGrantedAuthority("ROLE_EMPLEADO")));
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(emp, null, emp.getAuthorities()));
+
+        VentaRequest req = new VentaRequest();
+        req.setVersion(0);
+        req.setItems(List.of(buildItem(1L, 1L)));
+        req.setRemovedPagoIds(List.of(101L));
+        req.setRemovedChequeIds(List.of());
+
+        BusinessRuleException ex = assertThrows(BusinessRuleException.class,
+                () -> ventaService.modificarCarrito(ventaId, req, 2L));
+        assertEquals(Constants.ERR_SUPERVISOR_REQUIRED_PRIOR_DAY, ex.getMessage());
+        verify(ventaRepository, never()).updatePagoAnulado(anyLong());
+    }
+
+    @Test
+    @DisplayName("Pattern A: EMPLEADO blocked from undoing prior-day cashed cheque via cancelarCobroCheque")
+    void cancelarCobroCheque_PriorDay_BlockedForEmpleado_PatternA() {
+        Long chequeId = 1L;
+        Long ventaId = 100L;
+        Long pagoVentaId = 999L;
+
+        AlertaCheque cheque = new AlertaCheque(chequeId, ventaId, 500.0, LocalDate.now(), "COBRADO", pagoVentaId, null);
+        when(alertaChequeRepository.findById(chequeId)).thenReturn(Optional.of(cheque));
+
+        PagoVenta priorDayCobro = new PagoVenta(pagoVentaId, ventaId, 1L, 500.0, Constants.nowArt().minusDays(1), false, 1L);
+        when(ventaRepository.findPagosActivosByVentaId(ventaId)).thenReturn(List.of(priorDayCobro));
+
+        CustomUserDetails emp = new CustomUserDetails(
+                2L, "emp@test.com", "pass", "Empleado",
+                List.of(new SimpleGrantedAuthority("ROLE_EMPLEADO")));
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(emp, null, emp.getAuthorities()));
+
+        BusinessRuleException ex = assertThrows(BusinessRuleException.class,
+                () -> ventaService.cancelarCobroCheque(chequeId, 2L));
+        assertEquals(Constants.ERR_SUPERVISOR_REQUIRED_PRIOR_DAY, ex.getMessage());
+        verify(ventaRepository, never()).anularPagoVentaById(anyLong());
     }
 }

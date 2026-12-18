@@ -79,6 +79,7 @@ const getChequeRowMethodSelect = () => {
 describe('CobrosYPedidosPage - PAGO Modal Cheque Undo Batching', () => {
     beforeEach(() => {
         vi.resetAllMocks();
+        localStorage.setItem('userRole', 'ADMIN');
     });
 
     it('queues Deshacer Cobro and cancels all changes cleanly when Cancelar is clicked', async () => {
@@ -238,6 +239,7 @@ describe('CobrosYPedidosPage - BroadcastChannel PENDING_UPDATED notifications', 
 
     beforeEach(() => {
         vi.resetAllMocks();
+        localStorage.setItem('userRole', 'ADMIN');
         expect(typeof BroadcastChannel).toBe('function');
         receivedMessages = [];
         listenerChannel = new BroadcastChannel('centralizesys-pending-sales');
@@ -318,9 +320,9 @@ describe('CobrosYPedidosPage - BroadcastChannel PENDING_UPDATED notifications', 
 
         renderPage();
         fireEvent.click(await screen.findByRole('button', { name: /Cancelar/i }));
-        fireEvent.click(await screen.findByRole('button', { name: 'Confirmar Cancelación' }));
+        fireEvent.click(await screen.findByRole('button', { name: 'Confirmar Anulación' }));
 
-        await waitFor(() => expect(api.post).toHaveBeenCalledWith('/ventas/634/cancelar'));
+        await waitFor(() => expect(api.post).toHaveBeenCalledWith('/ventas/634/cancelar', {}));
         await waitFor(() =>
             expect(receivedMessages).toContainEqual({ type: 'PENDING_UPDATED', ventaId: 634, kind: 'CART_OR_STATUS' })
         );
@@ -395,14 +397,80 @@ describe('CobrosYPedidosPage - BroadcastChannel PENDING_UPDATED notifications', 
 
         renderPage();
         fireEvent.click(await screen.findByRole('button', { name: /Cancelar/i }));
-        fireEvent.click(await screen.findByRole('button', { name: 'Confirmar Cancelación' }));
+        fireEvent.click(await screen.findByRole('button', { name: 'Confirmar Anulación' }));
 
         await waitFor(() =>
-            expect(screen.queryByRole('button', { name: 'Confirmar Cancelación' })).not.toBeInTheDocument()
+            expect(screen.queryByRole('button', { name: 'Confirmar Anulación' })).not.toBeInTheDocument()
         );
-        expect(api.post).toHaveBeenCalledWith('/ventas/634/cancelar');
+        expect(api.post).toHaveBeenCalledWith('/ventas/634/cancelar', {});
         expect(receivedMessages).toEqual([]);
         expect(countListFetches()).toBeGreaterThanOrEqual(2);
+    });
+
+    it('sends explicit tipoReembolso from ReversalChoiceModal when cancelling a paid pending order', async () => {
+        api.get.mockImplementation((url) => {
+            if (url === '/cobros-y-pedidos') {
+                return Promise.resolve({ data: [{ ...pendingOrderItem, estado: 'PENDIENTE', liquid_pagado: 50000 }] });
+            }
+            if (url === '/ventas/metodos-pago') {
+                return Promise.resolve({ data: [{ id: 1, descripcion: 'Efectivo', acronimo: 'EFEC', activo: true }] });
+            }
+            return Promise.resolve({ data: [] });
+        });
+        api.post.mockResolvedValueOnce({});
+
+        renderPage();
+        fireEvent.click(await screen.findByRole('button', { name: /Cancelar/i }));
+        fireEvent.click(await screen.findByRole('button', { name: /Convertir a Saldo/i }));
+
+        await waitFor(() => expect(api.post).toHaveBeenCalledWith('/ventas/634/cancelar', { tipoReembolso: 'SALDO' }));
+    });
+
+    it('Pattern A: disables Cancelar on paid pending order when userRole is EMPLEADO', async () => {
+        localStorage.setItem('userRole', 'EMPLEADO');
+        setupPendingOrderGetMocks();
+
+        renderPage();
+        const cancelBtn = await screen.findByRole('button', { name: /Cancelar/i });
+        expect(cancelBtn).toBeDisabled();
+        expect(cancelBtn).toHaveAttribute('title', expect.stringContaining('Administrador o Dueño'));
+    });
+
+    it('Pattern A: disables prior-day payment Anular and prior-day COBRADO cheque Deshacer/Anular inside PAGO modal for EMPLEADO', async () => {
+        localStorage.setItem('userRole', 'EMPLEADO');
+        setupDefaultMocks({
+            cheques: [
+                {
+                    id: 81,
+                    monto: 30800,
+                    fechaCobro: '2026-11-10',
+                    fechaPagoCobro: '2026-11-10T15:00:00',
+                    estado: 'COBRADO',
+                    metodoPagoNombre: 'Efectivo',
+                    pagoVentaId: 1118
+                }
+            ],
+            pagos: [
+                { id: 1118, monto: 30800, metodo_pago_id: 2, fecha_pago: '2026-11-10T15:00:00', anulado: false },
+                { id: 1119, monto: 10000, metodo_pago_id: 1, fecha_pago: '2026-11-10T16:00:00', anulado: false }
+            ]
+        });
+
+        renderPage();
+        fireEvent.click(await screen.findByRole('button', { name: /Pago$/i }));
+
+        const undoBtn = await screen.findByRole('button', { name: /Deshacer/i });
+        expect(undoBtn).toBeDisabled();
+        expect(undoBtn).toHaveAttribute('title', expect.stringContaining('Administrador o Dueño'));
+
+        const anularBtns = screen.getAllByRole('button', { name: 'Anular' });
+        expect(anularBtns).toHaveLength(3);
+        // [0] is cheque-linked payment, [1] is prior-day regular payment, [2] is prior-day COBRADO cheque
+        expect(anularBtns[0]).toBeDisabled();
+        expect(anularBtns[1]).toBeDisabled();
+        expect(anularBtns[1]).toHaveAttribute('title', expect.stringContaining('Administrador o Dueño'));
+        expect(anularBtns[2]).toBeDisabled();
+        expect(anularBtns[2]).toHaveAttribute('title', expect.stringContaining('Administrador o Dueño'));
     });
 
     it('shows soft edit-presence warning modal when another user is editing and claims presence on override', async () => {

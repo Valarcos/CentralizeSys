@@ -8,12 +8,12 @@ import com.centralizesys.model.gastos.GastoCajaAnulacionRequest;
 import com.centralizesys.model.gastos.GastoCajaRequest;
 import com.centralizesys.repository.GastoCajaRepository;
 import com.centralizesys.repository.UsuarioRepository;
+import com.centralizesys.security.SecurityUtils;
+import com.centralizesys.util.Constants;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import com.centralizesys.model.auth.Usuario;
 
-import java.time.LocalDateTime;
-import java.time.ZoneId;
 import java.util.List;
 
 @Service
@@ -41,7 +41,7 @@ public class GastoCajaService {
         gasto.setCompraId(request.getCompraId());
 
         gasto.setFechaGasto(request.getFechaGasto());
-        gasto.setFechaRegistro(LocalDateTime.now(ZoneId.of("America/Argentina/Buenos_Aires")));
+        gasto.setFechaRegistro(Constants.nowArt());
         gasto.setRegistradoPorUsuarioId(authenticatedUserId);
 
         if (request.getPersonaInvolucrada() != null && !request.getPersonaInvolucrada().trim().isEmpty()) {
@@ -70,8 +70,16 @@ public class GastoCajaService {
             throw new IllegalStateException("El gasto ya se encuentra anulado");
         }
 
+        if (SecurityUtils.isCurrentUserEmpleado()
+                && (gasto.getFechaGasto() == null || gasto.getFechaGasto().toLocalDate().isBefore(Constants.todayArt()))) {
+            throw new BusinessRuleException(Constants.ERR_SUPERVISOR_REQUIRED_PRIOR_DAY);
+        }
+
         String razon = request != null ? request.getRazonAnulacion().trim() : "";
-        gastoCajaRepository.anular(id, razon);
+        int rowsAffected = gastoCajaRepository.anular(id, razon);
+        if (rowsAffected == 0) {
+            throw new BusinessRuleException("El gasto ya fue anulado concurrentemente o no existe.");
+        }
 
         String logMessage = "Gasto ID " + id + " anulado.";
         if (razon.isEmpty()) {

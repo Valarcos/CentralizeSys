@@ -2,6 +2,7 @@ package com.centralizesys.repository;
 
 import com.centralizesys.BaseIntegrationTest;
 import com.centralizesys.model.debt.DeudaResponse;
+import com.centralizesys.model.debt.PagoDeuda;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -230,5 +231,32 @@ class DeudoresRepositoryTest extends BaseIntegrationTest {
         // Assert
         assertThat(expired).hasSize(1);
         assertThat(expired.getFirst().getClienteNombre()).isEqualTo("Old Debtor");
+    }
+
+    @Test
+    @DisplayName("insertarPagoDeudaReturningId - persists es_cheque and maps esCheque in findPagoById and getPagosByDeudaId")
+    void insertarPagoDeudaReturningId_PersistsAndMapsEsChequeAcrossBothMappers() {
+        Long userId = createTestUser();
+        Long ventaId = createTestSale();
+        deudoresRepository.save(ventaId, "Cheque Debt Client", null, 350.0);
+        Long deudaId = deudoresRepository.findAll().stream()
+                .filter(d -> d.getVentaId().equals(ventaId))
+                .findFirst()
+                .orElseThrow()
+                .getId();
+
+        Long cashPagoId = deudoresRepository.insertarPagoDeudaReturningId(deudaId, 1L, 100.0, "Pago efectivo", userId);
+        Long chequePagoId = deudoresRepository.insertarPagoDeudaReturningId(deudaId, 1L, 250.0, "Cobro de cheque ID 99", userId, Boolean.TRUE);
+
+        PagoDeuda byIdCash = deudoresRepository.findPagoById(cashPagoId).orElseThrow();
+        PagoDeuda byIdCheque = deudoresRepository.findPagoById(chequePagoId).orElseThrow();
+        assertThat(byIdCash.getEsCheque()).isFalse();
+        assertThat(byIdCheque.getEsCheque()).isTrue();
+
+        List<PagoDeuda> byDeuda = deudoresRepository.getPagosByDeudaId(deudaId);
+        PagoDeuda listCash = byDeuda.stream().filter(p -> p.getId().equals(cashPagoId)).findFirst().orElseThrow();
+        PagoDeuda listCheque = byDeuda.stream().filter(p -> p.getId().equals(chequePagoId)).findFirst().orElseThrow();
+        assertThat(listCash.getEsCheque()).isFalse();
+        assertThat(listCheque.getEsCheque()).isTrue();
     }
 }

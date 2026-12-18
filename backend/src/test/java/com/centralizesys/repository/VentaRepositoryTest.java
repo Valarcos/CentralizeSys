@@ -402,7 +402,8 @@ class VentaRepositoryTest extends BaseIntegrationTest {
         jdbcTemplate.update("INSERT INTO clientes (id, nombre, activo, saldo_a_favor) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING", 99L, "New Client", true, 0.0);
 
         // Act
-        ventaRepository.updatePendingSaleHeader(id, 200.0, 10.0, 5.0, 0.0, 99L, "New Client", "MAYORISTA");
+        ventaRepository.updatePendingSaleHeader(
+                id, new VentaRepository.PendingSaleTotals(200.0, 10.0, 5.0, 25.5), 99L, "New Client", "MAYORISTA");
 
         // Assert
         Optional<Venta> updatedOpt = ventaRepository.findById(id);
@@ -411,9 +412,11 @@ class VentaRepositoryTest extends BaseIntegrationTest {
         assertThat(updated.getTotalVenta()).isEqualTo(200.0);
         assertThat(updated.getDescuentoGlobal()).isEqualTo(10.0);
         assertThat(updated.getRecargoGlobal()).isEqualTo(5.0);
+        assertThat(updated.getSaldoGenerado()).isEqualTo(25.5);
         assertThat(updated.getClienteId()).isEqualTo(99L);
         assertThat(updated.getClienteNombre()).isEqualTo("New Client");
         assertThat(updated.getTipoVenta()).isEqualTo("MAYORISTA");
+        assertThat(updated.getVersion()).isEqualTo(1);
     }
 
     @Test
@@ -428,12 +431,38 @@ class VentaRepositoryTest extends BaseIntegrationTest {
         );
 
         // Act
-        ventaRepository.updatePendingSaleHeader(id, 200.0, 0.0, 0.0, 0.0, null, "Legacy Client", "MINORISTA");
+        ventaRepository.updatePendingSaleHeader(
+                id, new VentaRepository.PendingSaleTotals(200.0, 0.0, 0.0, null), null, "Legacy Client", "MINORISTA");
 
         // Assert
         java.util.Optional<com.centralizesys.model.sales.Venta> updatedOpt = ventaRepository.findById(id);
         org.assertj.core.api.Assertions.assertThat(updatedOpt).isPresent();
+        org.assertj.core.api.Assertions.assertThat(updatedOpt.get().getSaldoGenerado()).isZero();
         org.assertj.core.api.Assertions.assertThat(updatedOpt.get().getVersion()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("updatePendingSaleHeader - fails on non-PENDIENTE sale and rejects null PendingSaleTotals")
+    void updatePendingSaleHeader_RejectsNonPendingOrNullTotals() {
+        Long userId = createTestUser();
+        Venta activaVenta = new Venta();
+        activaVenta.setFecha(LocalDateTime.of(2026, java.time.Month.JANUARY, 1, 12, 0));
+        activaVenta.setClienteNombre("Active Client");
+        activaVenta.setTotalVenta(100.0);
+        activaVenta.setTipoVenta("MINORISTA");
+        activaVenta.setEstado("ACTIVA");
+        activaVenta.setUsuarioId(userId);
+        Long activaId = ventaRepository.saveVenta(activaVenta);
+
+        VentaRepository.PendingSaleTotals totals = new VentaRepository.PendingSaleTotals(250.0, 0.0, 0.0, 0.0);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                ventaRepository.updatePendingSaleHeader(activaId, totals, null, "Changed", "MINORISTA"))
+                .isInstanceOf(com.centralizesys.exception.BusinessRuleException.class);
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                ventaRepository.updatePendingSaleHeader(activaId, null, null, "Changed", "MINORISTA"))
+                .isInstanceOf(NullPointerException.class)
+                .hasMessageContaining("PendingSaleTotals must not be null");
     }
 
     // --- lockVentaForPaymentProcessing Tests ---
@@ -503,5 +532,34 @@ class VentaRepositoryTest extends BaseIntegrationTest {
 
         // Assert
         assertThat(locked).isFalse();
+    }
+
+    @Test
+    @DisplayName("savePagoUnicoReturningId - persists es_cheque and maps esCheque via findPagosByVentaId / findPagosActivosByVentaId")
+    void savePagoUnicoReturningId_PersistsAndMapsEsChequeFlag() {
+        Long userId = createTestUser();
+        Venta venta = new Venta();
+        venta.setFecha(LocalDateTime.now());
+        venta.setTotalVenta(470.0);
+        venta.setEstado("ACTIVA");
+        venta.setUsuarioId(userId);
+        Long ventaId = ventaRepository.saveVenta(venta);
+
+        Long cashPagoId = ventaRepository.savePagoUnicoReturningId(ventaId, 1L, 120.0, userId, Boolean.FALSE);
+        Long chequePagoId = ventaRepository.savePagoUnicoReturningId(ventaId, 1L, 350.0, userId, Boolean.TRUE, Boolean.TRUE);
+
+        List<PagoVenta> allPagos = ventaRepository.findPagosByVentaId(ventaId);
+        List<PagoVenta> activePagos = ventaRepository.findPagosActivosByVentaId(ventaId);
+
+        assertThat(allPagos).hasSize(2);
+        assertThat(activePagos).hasSize(2);
+
+        PagoVenta mappedCash = allPagos.stream().filter(p -> p.getId().equals(cashPagoId)).findFirst().orElseThrow();
+        PagoVenta mappedCheque = activePagos.stream().filter(p -> p.getId().equals(chequePagoId)).findFirst().orElseThrow();
+
+        assertThat(mappedCash.getEsCheque()).isFalse();
+        assertThat(mappedCash.getEsSena()).isFalse();
+        assertThat(mappedCheque.getEsCheque()).isTrue();
+        assertThat(mappedCheque.getEsSena()).isTrue();
     }
 }

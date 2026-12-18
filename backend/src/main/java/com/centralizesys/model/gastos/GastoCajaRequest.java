@@ -1,5 +1,6 @@
 package com.centralizesys.model.gastos;
 
+import com.centralizesys.util.Constants;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Positive;
@@ -24,10 +25,10 @@ public class GastoCajaRequest {
     private String motivo;
 
     // Si viene null, se usará el default asignado al instanciar
-    private LocalDateTime fechaGasto = LocalDateTime.now(java.time.ZoneId.of("America/Argentina/Buenos_Aires"));
+    private LocalDateTime fechaGasto = Constants.nowArt();
 
     public void setFechaGasto(LocalDateTime fechaGasto) {
-        this.fechaGasto = (fechaGasto != null) ? fechaGasto : LocalDateTime.now(java.time.ZoneId.of("America/Argentina/Buenos_Aires"));
+        this.fechaGasto = (fechaGasto != null) ? fechaGasto : Constants.nowArt();
     }
 
     // Si viene null o vacío, se usará el nombre del usuario logueado

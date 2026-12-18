@@ -1,11 +1,14 @@
 package com.centralizesys.repository;
 
 import com.centralizesys.exception.InfrastructureException;
+import com.centralizesys.util.Constants;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Repository;
+
+import java.time.LocalDateTime;
 
 @Repository
 public class DevolucionesRepository {
@@ -32,13 +35,16 @@ public class DevolucionesRepository {
     public Long save(Long ventaId, Long detalleVentaId, Long cantidadDevuelta,
                      Double montoReembolsado, String tipoReembolso,
                      String observaciones, Long usuarioId) {
+        LocalDateTime nowArt = Constants.nowArt();
         String sql = """
                     INSERT INTO devoluciones_venta
                         (venta_id, detalle_venta_id, cantidad_devuelta, monto_reembolsado,
-                         tipo_reembolso, observaciones, creado_por, actualizado_por)
+                         tipo_reembolso, observaciones, fecha_devolucion, fecha_creacion, fecha_actualizacion,
+                         creado_por, actualizado_por)
                     VALUES
                         (:ventaId, :detalleVentaId, :cantidadDevuelta, :montoReembolsado,
-                         :tipoReembolso, :observaciones, :usuarioId, :usuarioId)
+                         :tipoReembolso, :observaciones, :nowArt, :nowArt, :nowArt,
+                         :usuarioId, :usuarioId)
                 """;
 
         MapSqlParameterSource params = new MapSqlParameterSource()
@@ -48,6 +54,7 @@ public class DevolucionesRepository {
                 .addValue("montoReembolsado",  montoReembolsado)
                 .addValue("tipoReembolso",     tipoReembolso)
                 .addValue("observaciones",     observaciones)
+                .addValue("nowArt",            nowArt)
                 .addValue("usuarioId",         usuarioId);
 
         KeyHolder keyHolder = new GeneratedKeyHolder();

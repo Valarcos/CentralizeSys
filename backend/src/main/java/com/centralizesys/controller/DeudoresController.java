@@ -7,12 +7,14 @@ import com.centralizesys.model.debt.PagoDeudaRequest;
 import com.centralizesys.model.dto.PageResponse;
 import com.centralizesys.service.DeudoresService;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
 
 @RestController
 @RequestMapping("/api/deudores")
+@PreAuthorize("hasAnyRole('ADMIN', 'OWNER', 'EMPLEADO')")
 public class DeudoresController {
 
     private final DeudoresService service;

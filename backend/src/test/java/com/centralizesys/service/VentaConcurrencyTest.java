@@ -13,6 +13,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 
 import java.time.LocalDate;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -133,6 +134,7 @@ public class VentaConcurrencyTest extends BaseIntegrationTest {
 
         AtomicInteger successCount = new AtomicInteger(0);
         AtomicInteger exceptionCount = new AtomicInteger(0);
+        List<Throwable> unexpectedErrors = new CopyOnWriteArrayList<>();
 
         for (int i = 0; i < threads; i++) {
             executor.submit(() -> {
@@ -142,7 +144,11 @@ public class VentaConcurrencyTest extends BaseIntegrationTest {
                     successCount.incrementAndGet();
                 } catch (BusinessRuleException e) {
                     exceptionCount.incrementAndGet();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    unexpectedErrors.add(e);
                 } catch (Exception e) {
+                    unexpectedErrors.add(e);
                 } finally {
                     done.countDown();
                 }
@@ -155,6 +161,7 @@ public class VentaConcurrencyTest extends BaseIntegrationTest {
         // With the introduction of Optimistic Locking (versioning), Last-Writer-Wins is now prevented.
         // The first thread to acquire the lock and verify the version will succeed.
         // Subsequent threads will read the updated version (after acquiring the lock) and fail.
+        assertTrue(unexpectedErrors.isEmpty(), () -> "Unexpected concurrency errors: " + unexpectedErrors);
         assertEquals(1, successCount.get(), "Only one thread should succeed due to Optimistic Locking");
         assertEquals(threads - 1, exceptionCount.get(), "Other threads should fail with BusinessRuleException");
     }
@@ -192,6 +199,7 @@ public class VentaConcurrencyTest extends BaseIntegrationTest {
 
         AtomicInteger successCount = new AtomicInteger(0);
         AtomicInteger exceptionCount = new AtomicInteger(0);
+        List<Throwable> unexpectedErrors = new CopyOnWriteArrayList<>();
 
         for (int i = 0; i < threads; i++) {
             executor.submit(() -> {
@@ -201,7 +209,11 @@ public class VentaConcurrencyTest extends BaseIntegrationTest {
                     successCount.incrementAndGet();
                 } catch (BusinessRuleException e) {
                     exceptionCount.incrementAndGet();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    unexpectedErrors.add(e);
                 } catch (Exception e) {
+                    unexpectedErrors.add(e);
                 } finally {
                     done.countDown();
                 }
@@ -211,6 +223,7 @@ public class VentaConcurrencyTest extends BaseIntegrationTest {
         latch.countDown();
         done.await(5, TimeUnit.SECONDS);
 
+        assertTrue(unexpectedErrors.isEmpty(), () -> "Unexpected concurrency errors: " + unexpectedErrors);
         assertEquals(1, successCount.get(), "Only one thread should succeed cashing cheque");
         assertEquals(threads - 1, exceptionCount.get(), "Other threads should fail");
     }
@@ -253,7 +266,7 @@ public class VentaConcurrencyTest extends BaseIntegrationTest {
             executor.submit(() -> {
                 try {
                     startLatch.await();
-                    ventaService.anularVentaHistorica(activaSale.getId());
+                    ventaService.anularVentaHistorica(activaSale.getId(), "EFECTIVO", userId);
                     successCount.incrementAndGet();
                 } catch (BusinessRuleException e) {
                     exceptionCount.incrementAndGet();

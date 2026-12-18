@@ -4,6 +4,7 @@ import com.centralizesys.BaseIntegrationTest;
 import com.centralizesys.model.sales.Venta;
 import com.centralizesys.repository.DeudoresRepository;
 import com.centralizesys.repository.VentaRepository;
+import com.centralizesys.util.Constants;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -91,7 +92,7 @@ class UnifiedViewServiceIntegrationTest extends BaseIntegrationTest {
                 .findFirst()
                 .orElseThrow(() -> new AssertionError("Test sale not found in Unified View"));
 
-        assertThat(saleData.get("tipo")).isEqualTo("FIADO");
+        assertThat(saleData).containsEntry("tipo", "FIADO");
         assertThat(Double.valueOf(saleData.get("monto_total").toString())).isEqualTo(1000.0);
 
         // Verify mathematically that ONLY the active cost (400.0) was captured,
@@ -202,5 +203,89 @@ class UnifiedViewServiceIntegrationTest extends BaseIntegrationTest {
         """, ventaId);
 
         return ventaId;
+    }
+
+    @Test
+    @DisplayName("getCobrosYPedidos populates cliente_id on all 3 branches and computes PEDIDO liquid_pagado excluding SALDO, DEVOLUCION, AJUSTE, and voided payments")
+    void getCobrosYPedidos_PopulatesClienteIdAndComputesPedidoLiquidPagado() {
+        Long userId = createTestUser();
+        authenticateUser(userId, "ROLE_ADMIN");
+
+        jdbcTemplate.update("""
+            INSERT INTO clientes (nombre, activo, creado_por, actualizado_por)
+            VALUES ('UVS Verified Client', true, ?, ?)
+        """, userId, userId);
+        Long clienteId = jdbcTemplate.queryForObject(
+                "SELECT id FROM clientes WHERE nombre = 'UVS Verified Client' ORDER BY id DESC LIMIT 1", Long.class);
+
+        jdbcTemplate.update("""
+            INSERT INTO metodos_pago (acronimo, descripcion, activo)
+            VALUES ('AJUSTE', 'Ajuste Contable', false)
+            ON CONFLICT (acronimo) DO NOTHING
+        """);
+        Long cashMethodId = jdbcTemplate.queryForObject("SELECT id FROM metodos_pago WHERE acronimo = 'E'", Long.class);
+        Long saldoMethodId = jdbcTemplate.queryForObject("SELECT id FROM metodos_pago WHERE acronimo = 'SALDO'", Long.class);
+        Long devMethodId = jdbcTemplate.queryForObject("SELECT id FROM metodos_pago WHERE acronimo = 'DEVOLUCION'", Long.class);
+        Long ajusteMethodId = jdbcTemplate.queryForObject("SELECT id FROM metodos_pago WHERE acronimo = 'AJUSTE'", Long.class);
+
+        LocalDateTime nowArt = Constants.nowArt();
+
+        // 1. FIADO with cliente_id
+        Venta fiadoSale = new Venta();
+        fiadoSale.setFecha(nowArt);
+        fiadoSale.setClienteNombre("UVS Verified Client");
+        fiadoSale.setClienteId(clienteId);
+        fiadoSale.setTotalVenta(1000.0);
+        fiadoSale.setUsuarioId(userId);
+        fiadoSale.setEstado("ACTIVA");
+        Long fiadoVentaId = ventaRepository.saveVenta(fiadoSale);
+        deudoresRepository.save(fiadoVentaId, "UVS Verified Client", clienteId, 1000.0);
+
+        // 2. CHEQUE with cliente_id
+        Venta chequeSale = new Venta();
+        chequeSale.setFecha(nowArt);
+        chequeSale.setClienteNombre("UVS Verified Client");
+        chequeSale.setClienteId(clienteId);
+        chequeSale.setTotalVenta(800.0);
+        chequeSale.setUsuarioId(userId);
+        chequeSale.setEstado("ACTIVA");
+        Long chequeVentaId = ventaRepository.saveVenta(chequeSale);
+        jdbcTemplate.update("""
+            INSERT INTO alertas_cheques (venta_id, monto, estado, fecha_cobro)
+            VALUES (?, 800.0, 'PENDIENTE', ?)
+        """, chequeVentaId, Constants.todayArt());
+
+        // 3. PEDIDO with cliente_id + mixed pagos_venta (only active cash = 500.0 counts toward liquid_pagado)
+        Venta pedido = new Venta();
+        pedido.setFecha(nowArt);
+        pedido.setClienteNombre("UVS Verified Client");
+        pedido.setClienteId(clienteId);
+        pedido.setTotalVenta(2000.0);
+        pedido.setUsuarioId(userId);
+        pedido.setEstado("PENDIENTE");
+        Long pedidoId = ventaRepository.saveVenta(pedido);
+
+        jdbcTemplate.update("INSERT INTO pagos_venta (venta_id, metodo_pago_id, monto, anulado, es_sena, usuario_id) VALUES (?, ?, 500.0, false, true, ?)", pedidoId, cashMethodId, userId);
+        jdbcTemplate.update("INSERT INTO pagos_venta (venta_id, metodo_pago_id, monto, anulado, es_sena, usuario_id) VALUES (?, ?, 300.0, false, true, ?)", pedidoId, saldoMethodId, userId);
+        jdbcTemplate.update("INSERT INTO pagos_venta (venta_id, metodo_pago_id, monto, anulado, es_sena, usuario_id) VALUES (?, ?, 200.0, false, true, ?)", pedidoId, devMethodId, userId);
+        jdbcTemplate.update("INSERT INTO pagos_venta (venta_id, metodo_pago_id, monto, anulado, es_sena, usuario_id) VALUES (?, ?, 100.0, false, true, ?)", pedidoId, ajusteMethodId, userId);
+        jdbcTemplate.update("INSERT INTO pagos_venta (venta_id, metodo_pago_id, monto, anulado, es_sena, usuario_id) VALUES (?, ?, 400.0, true, true, ?)", pedidoId, cashMethodId, userId);
+
+        List<Map<String, Object>> rows = unifiedViewService.getCobrosYPedidos();
+
+        Map<String, Object> fiadoRow = rows.stream()
+                .filter(r -> "FIADO".equals(r.get("tipo")) && r.get("venta_id") != null && Long.valueOf(r.get("venta_id").toString()).equals(fiadoVentaId))
+                .findFirst().orElseThrow();
+        Map<String, Object> chequeRow = rows.stream()
+                .filter(r -> "CHEQUE".equals(r.get("tipo")) && r.get("venta_id") != null && Long.valueOf(r.get("venta_id").toString()).equals(chequeVentaId))
+                .findFirst().orElseThrow();
+        Map<String, Object> pedidoRow = rows.stream()
+                .filter(r -> "PEDIDO".equals(r.get("tipo")) && r.get("id_referencia") != null && Long.valueOf(r.get("id_referencia").toString()).equals(pedidoId))
+                .findFirst().orElseThrow();
+
+        assertThat(Long.valueOf(fiadoRow.get("cliente_id").toString())).isEqualTo(clienteId);
+        assertThat(Long.valueOf(chequeRow.get("cliente_id").toString())).isEqualTo(clienteId);
+        assertThat(Long.valueOf(pedidoRow.get("cliente_id").toString())).isEqualTo(clienteId);
+        assertThat(Double.valueOf(pedidoRow.get("liquid_pagado").toString())).isEqualTo(500.0);
     }
 }

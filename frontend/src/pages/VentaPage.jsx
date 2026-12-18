@@ -12,6 +12,7 @@ import { printVentaOrDeudaReceipt } from '../services/receiptService';
 import { blockNonNumericKeys, blockNonIntegerKeys, sanitizeNumericPaste, sanitizeIntegerPaste, enforceMoneyFormat } from '../utils/numericInput';
 import './VentaPage.css';
 import { logger } from '../utils/logger';
+import { isSelectablePaymentMethod, ACRONIMO_SALDO } from '../utils/uiGuards';
 import {
     flushLocalQtyBuffer,
     executePendingPutThenFinalize,
@@ -1235,10 +1236,10 @@ export default function VentaPage() {
     const clientHasSaldo = selectedClientObj != null && (selectedClientObj.saldoAFavor ?? 0) > 0;
 
     const availableMethods = paymentMethods.filter(m => {
-        if (m.activo === false) return false;
+        if (!isSelectablePaymentMethod(m)) return false;
         const acronimo = (m.acronimo || '').toUpperCase();
         // Hide SALDO method entirely when no matching client with available balance
-        if (acronimo === 'SALDO' && !clientHasSaldo) return false;
+        if (acronimo === ACRONIMO_SALDO && !clientHasSaldo) return false;
         return true;
     });
 

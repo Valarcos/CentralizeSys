@@ -7,6 +7,8 @@ services:
       POSTGRES_DB: ${DB_NAME}
       POSTGRES_USER: ${DB_USER}
       POSTGRES_PASSWORD: ${DB_PASSWORD}
+      TZ: America/Argentina/Buenos_Aires
+      PGTZ: America/Argentina/Buenos_Aires
     volumes:
       - postgres_data:/var/lib/postgresql/data
     networks:
@@ -27,6 +29,7 @@ services:
       - CORS_ALLOWED_ORIGINS=https://mariaclosys.com.ar,https://www.mariaclosys.com.ar
       # Ensure Spring Boot parses X-Forwarded-For headers from Caddy for correct IP auditing
       - SERVER_FORWARD_HEADERS_STRATEGY=native
+      - TZ=America/Argentina/Buenos_Aires
       # Configure Spring Boot to connect to the 'db' container
       - SPRING_DATASOURCE_URL=jdbc:postgresql://db:5432/${DB_NAME}
       # Required Java memory limits for Ampere A1 Free Tier to avoid OOM killer

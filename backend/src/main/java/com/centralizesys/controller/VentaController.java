@@ -15,12 +15,14 @@ import com.centralizesys.service.VentaService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
 
 @RestController
 @RequestMapping("/api/ventas")
+@PreAuthorize("hasAnyRole('ADMIN', 'OWNER', 'EMPLEADO')")
 public class VentaController {
 
     private final VentaService ventaService;
@@ -74,10 +76,14 @@ public class VentaController {
         return ResponseEntity.ok(response);
     }
 
+    @Idempotent
     @PostMapping("/{id}/cancelar")
-    public ResponseEntity<Void> cancelarPendiente(@PathVariable Long id) {
+    public ResponseEntity<Void> cancelarPendiente(
+            @PathVariable Long id,
+            @RequestBody(required = false) com.centralizesys.model.sales.VentaReversalRequest request) {
         Long authenticatedUserId = SecurityUtils.getAuthenticatedUserId();
-        ventaService.cancelarPendiente(id, authenticatedUserId);
+        String tipoReembolso = request != null ? request.getTipoReembolso() : null;
+        ventaService.cancelarPendiente(id, tipoReembolso, authenticatedUserId);
         pendingEditPresenceService.releaseAll(id);
         return ResponseEntity.ok().build();
     }
@@ -175,9 +181,13 @@ public class VentaController {
         return ResponseEntity.ok(venta.getPagos());
     }
 
+    @Idempotent
     @PostMapping("/{id}/anular")
-    public ResponseEntity<Void> anularVenta(@PathVariable Long id) {
-        ventaService.anularVentaHistorica(id);
+    public ResponseEntity<Void> anularVenta(
+            @PathVariable Long id,
+            @RequestBody(required = false) com.centralizesys.model.sales.VentaReversalRequest request) {
+        String tipoReembolso = request != null ? request.getTipoReembolso() : null;
+        ventaService.anularVentaHistorica(id, tipoReembolso, SecurityUtils.getAuthenticatedUserId());
         return ResponseEntity.ok().build();
     }
 

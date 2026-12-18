@@ -18,6 +18,8 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import com.centralizesys.model.sales.MetodoPago;
+import java.util.Collections;
 import java.util.List;
 
 @Service
@@ -146,34 +148,46 @@ public class DeudoresService {
 
     private void processSinglePaymentRecord(Long id, PagoDeudaRequest pago, DeudaResponse deuda, Long saldoId, Long usuarioId) {
         if (pago.getFechaCobro() != null) {
-            // It's a cheque payment for a debt!
-            AlertaCheque cheque = new AlertaCheque();
-            cheque.setVentaId(deuda.getVentaId());
-            cheque.setMonto(pago.getMontoPago());
-            cheque.setFechaCobro(pago.getFechaCobro());
-            cheque.setEstado(DebtStatus.PENDIENTE.name());
-            cheque.setTipoOrigen("DEUDA_FIADO");
-            alertaChequeRepository.save(cheque);
-        } else {
-            // Standard cash/transfer
-            com.centralizesys.model.sales.MetodoPago metodo = metodoPagoRepository.findById(pago.getMetodoPagoId())
-                    .orElseThrow(() -> new BusinessRuleException("Método de pago no encontrado."));
-            if (!metodo.isActivo()) {
-                throw new BusinessRuleException("El método de pago '" + metodo.getDescripcion() + "' se encuentra desactivado.");
-            }
+            recordChequePayment(pago, deuda);
+            return;
+        }
+        processLiquidPaymentRecord(id, pago, deuda, saldoId, usuarioId);
+    }
 
-            if (saldoId != null && saldoId.equals(pago.getMetodoPagoId())) {
-                if (deuda.getClienteId() == null) {
-                    throw new BusinessRuleException("El pago con Saldo a Favor requiere un cliente seleccionado.");
-                }
-                int rows = clienteRepository.deductSaldo(deuda.getClienteId(), pago.getMontoPago());
-                if (rows == 0) {
-                    throw new BusinessRuleException("Saldo a favor insuficiente para el cliente.");
-                }
-            }
-            String obs = pago.getObservaciones();
-            if (obs != null && obs.length() > 255) obs = obs.substring(0, 255);
-            repository.insertarPagoDeuda(id, pago.getMetodoPagoId(), pago.getMontoPago(), obs, usuarioId);
+    private void recordChequePayment(PagoDeudaRequest pago, DeudaResponse deuda) {
+        AlertaCheque cheque = new AlertaCheque();
+        cheque.setVentaId(deuda.getVentaId());
+        cheque.setMonto(pago.getMontoPago());
+        cheque.setFechaCobro(pago.getFechaCobro());
+        cheque.setEstado(DebtStatus.PENDIENTE.name());
+        cheque.setTipoOrigen("DEUDA_FIADO");
+        alertaChequeRepository.save(cheque);
+    }
+
+    private void processLiquidPaymentRecord(Long id, PagoDeudaRequest pago, DeudaResponse deuda, Long saldoId, Long usuarioId) {
+        MetodoPago metodo = metodoPagoRepository.findById(pago.getMetodoPagoId())
+                .orElseThrow(() -> new BusinessRuleException("Método de pago no encontrado."));
+        if (!metodo.isActivo()) {
+            throw new BusinessRuleException("El método de pago '" + metodo.getDescripcion() + "' se encuentra desactivado.");
+        }
+        deductSaldoIfApplicable(pago, deuda, saldoId);
+        String obs = pago.getObservaciones();
+        if (obs != null && obs.length() > 255) {
+            obs = obs.substring(0, 255);
+        }
+        repository.insertarPagoDeuda(id, pago.getMetodoPagoId(), pago.getMontoPago(), obs, usuarioId);
+    }
+
+    private void deductSaldoIfApplicable(PagoDeudaRequest pago, DeudaResponse deuda, Long saldoId) {
+        if (saldoId == null || !saldoId.equals(pago.getMetodoPagoId())) {
+            return;
+        }
+        if (deuda.getClienteId() == null) {
+            throw new BusinessRuleException("El pago con Saldo a Favor requiere un cliente seleccionado.");
+        }
+        int rows = clienteRepository.deductSaldo(deuda.getClienteId(), pago.getMontoPago());
+        if (rows == 0) {
+            throw new BusinessRuleException("Saldo a favor insuficiente para el cliente.");
         }
     }
 
@@ -219,9 +233,7 @@ public class DeudoresService {
                 .filter(p -> !Boolean.TRUE.equals(p.getAnulado()))
                 .toList();
 
-        List<AlertaCheque> cheques = (ventaReceipt != null)
-                ? ventaReceipt.getCheques()
-                : (deuda.getVentaId() != null ? alertaChequeRepository.findByVentaId(deuda.getVentaId()) : java.util.Collections.emptyList());
+        List<AlertaCheque> cheques = resolveChequesForDebtReceipt(ventaReceipt, deuda);
 
         double pagosDeudaTotal = pagosDeuda.stream().mapToDouble(PagoDeuda::getMonto).sum();
         double chequesDeudaTotal = cheques.stream()
@@ -242,6 +254,16 @@ public class DeudoresService {
                 .build();
     }
 
+    private List<AlertaCheque> resolveChequesForDebtReceipt(VentaReceiptDto ventaReceipt, DeudaResponse deuda) {
+        if (ventaReceipt != null) {
+            return ventaReceipt.getCheques();
+        }
+        if (deuda.getVentaId() != null) {
+            return alertaChequeRepository.findByVentaId(deuda.getVentaId());
+        }
+        return Collections.emptyList();
+    }
+
     @Transactional
     public void anularPago(Long pagoId) {
         // 1. Fetch payment
@@ -252,11 +274,16 @@ public class DeudoresService {
             throw new BusinessRuleException("El pago ya ha sido anulado.");
         }
 
+        if (com.centralizesys.security.SecurityUtils.isCurrentUserEmpleado()
+                && (pago.getFechaPago() == null || pago.getFechaPago().toLocalDate().isBefore(Constants.todayArt()))) {
+            throw new BusinessRuleException(Constants.ERR_SUPERVISOR_REQUIRED_PRIOR_DAY);
+        }
+
         // 2. Fetch debt
         DeudaResponse deuda = repository.findById(pago.getDeudaId())
                 .orElseThrow(() -> new ResourceNotFoundException("Deuda", pago.getDeudaId()));
 
-        if ("ANULADA".equals(deuda.getEstado())) {
+        if (Constants.ESTADO_ANULADA.equals(deuda.getEstado())) {
             throw new BusinessRuleException("No se puede anular un pago de una deuda ya anulada.");
         }
 
@@ -277,7 +304,7 @@ public class DeudoresService {
 
         // Restore Saldo a Favor (Vector 10)
         metodoPagoRepository.findById(pago.getMetodoPagoId())
-                .filter(mp -> "SALDO".equals(mp.getAcronimo()))
+                .filter(mp -> Constants.ACRONIMO_SALDO.equals(mp.getAcronimo()))
                 .ifPresent(mp -> {
                     if (deuda.getClienteId() != null) {
                         clienteRepository.addSaldo(deuda.getClienteId(), pago.getMonto());

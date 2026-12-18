@@ -1,14 +1,17 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import api from '../services/api';
-import { formatCurrency, formatDate, getTodayArgentina, getDaysAgoArgentina } from '../utils/format';
+import { formatCurrency, formatDate, getTodayArgentina, getDaysAgoArgentina, toDateKeyArgentina } from '../utils/format';
+import { isSupervisorRole, isRegisteredClientId } from '../utils/uiGuards';
+import { logger } from '../utils/logger';
 import SalesDetailModal from '../components/SalesDetailModal';
-import CancellationModal from '../components/CancellationModal';
+import ReversalChoiceModal from '../components/ReversalChoiceModal';
 import PartialReturnModal from '../components/PartialReturnModal';
 import { printVentaOrDeudaReceipt } from '../services/receiptService';
 import toast from 'react-hot-toast';
 import './SalesHistoryPage.css';
 
 export default function SalesHistoryPage() {
+    const isSupervisor = isSupervisorRole();
     // Default: Last 30 days
     const [startDate, setStartDate] = useState(() => getDaysAgoArgentina(30));
     const [endDate, setEndDate] = useState(() => getTodayArgentina());
@@ -21,7 +24,6 @@ export default function SalesHistoryPage() {
     const [totalElements, setTotalElements] = useState(0);
     const [loading, setLoading] = useState(true);
     const [selectedSale, setSelectedSale] = useState(null);
-    const [saleToCancel, setSaleToCancel] = useState(null);
     const [saleToReturn, setSaleToReturn] = useState(null); // For PartialReturnModal
     const [paymentMethods, setPaymentMethods] = useState([]);
     const [isPrinting, setIsPrinting] = useState(false);
@@ -39,7 +41,7 @@ export default function SalesHistoryPage() {
                 const res = await api.get('/ventas/metodos-pago');
                 if (isMounted.current) setPaymentMethods(res.data);
             } catch (error) {
-                console.error('Error fetching payment methods:', error);
+                logger.error('[SalesHistoryPage::fetchPaymentMethods]', error);
             }
         };
         fetchPaymentMethods();
@@ -94,7 +96,7 @@ export default function SalesHistoryPage() {
             setTotalPages(res.data.totalPages);
             setTotalElements(res.data.totalElements);
         } catch (error) {
-            console.error("Error loading sales", error);
+            logger.error('[SalesHistoryPage::loadSales]', error);
             const msg = error.response?.data?.message;
             if (msg) toast.error(msg);
         } finally {
@@ -119,11 +121,14 @@ export default function SalesHistoryPage() {
                 const deudorRes = await api.get(`/deudores/venta/${saleId}`, { silent: true });
                 debtorInfo = deudorRes.data;
             } catch (err) {
-                // If it fails with 404, there is no debt. Proceed with standard receipt.
+                // 404 is expected when a sale has no associated debt; surface unexpected lookup failures in dev logs.
+                if (err?.response?.status !== 404) {
+                    logger.warn('[SalesHistoryPage::handleOpenDetails::deudorLookup]', err);
+                }
             }
             if (isMounted.current) setSelectedSale({ ...res.data, debtorInfo });
         } catch (error) {
-            console.error("Error fetching sale details", error);
+            logger.error('[SalesHistoryPage::handleOpenDetails]', error);
         }
     };
     const handlePrintDirect = async (saleId, printItems = true) => {
@@ -133,7 +138,7 @@ export default function SalesHistoryPage() {
         try {
             await printVentaOrDeudaReceipt(saleId, { printItems, methods: paymentMethods });
         } catch (error) {
-            console.error('Error generating direct print:', error);
+            logger.error('[SalesHistoryPage::handlePrintDirect]', error);
             toast.error('Error al generar el PDF. Intente abriendo el detalle.');
         } finally {
             isPrintingRef.current = false;
@@ -143,21 +148,51 @@ export default function SalesHistoryPage() {
 
     const [isCancelling, setIsCancelling] = useState(false);
     const isCancellingRef = useRef(false);
+    const [cancelModalData, setCancelModalData] = useState(null);
+    const [isLoadingCancelInfo, setIsLoadingCancelInfo] = useState(false);
 
-    const confirmAnularVenta = async () => {
-        if (!saleToCancel || isCancellingRef.current) return;
+    const openAnularModal = async (sale) => {
+        if (isLoadingCancelInfo || isCancellingRef.current) return;
+        setIsLoadingCancelInfo(true);
+        try {
+            // Single atomic GET /receipt includes server-computed totalLiquidPaid (handles DEVOLUCION / inactive methods omitted by /metodos-pago)
+            const res = await api.get(`/ventas/${sale.id}/receipt`);
+            const receipt = res.data;
+            if (typeof receipt?.totalLiquidPaid !== 'number' || Number.isNaN(receipt.totalLiquidPaid)) {
+                throw new Error('Respuesta incompleta del comprobante (totalLiquidPaid).');
+            }
+            const liquidPaid = Math.round(receipt.totalLiquidPaid * 100.0) / 100.0;
+            if (isMounted.current) {
+                setCancelModalData({
+                    sale,
+                    liquidPaid,
+                    hasRegisteredClient: isRegisteredClientId(sale.clienteId)
+                });
+            }
+        } catch (error) {
+            logger.error('[SalesHistoryPage::openAnularModal]', error);
+            toast.error('No se pudo verificar el estado de pagos de la venta.');
+        } finally {
+            if (isMounted.current) setIsLoadingCancelInfo(false);
+        }
+    };
+
+    const confirmAnularVenta = async (tipoReembolso = null) => {
+        if (!cancelModalData?.sale || isCancellingRef.current) return;
         isCancellingRef.current = true;
         setIsCancelling(true);
         try {
-            await api.post(`/ventas/${saleToCancel}/anular`);
+            await api.post(
+                `/ventas/${cancelModalData.sale.id}/anular`,
+                tipoReembolso ? { tipoReembolso } : {}
+            );
             toast.success("Venta anulada exitosamente.");
-            setSaleToCancel(null);
+            if (isMounted.current) setCancelModalData(null);
             loadSales();
         } catch (error) {
-            console.error("Error anular venta", error);
-            // toast.error is handled globally by interceptor now, but keeping this as fallback or letting interceptor handle it
-            setSaleToCancel(null);
-            loadSales(); // Auto-refresh in case it was a concurrency issue
+            logger.error('[SalesHistoryPage::confirmAnularVenta]', error);
+            if (isMounted.current) setCancelModalData(null);
+            loadSales();
         } finally {
             isCancellingRef.current = false;
             if (isMounted.current) setIsCancelling(false);
@@ -305,8 +340,13 @@ export default function SalesHistoryPage() {
                                                 </button>
                                             </div>
                                             <div className="action-buttons-row">
-                                                {sale.estado === 'ANULADA' ? (
-                                                    <span className="label-cancelada" style={{ width: '100%', textAlign: 'center' }}>CANCELADA</span>
+                                                {sale.estado === 'ANULADA' || sale.estado === 'DEVUELTA_TOTAL' ? (
+                                                    <span
+                                                        className={sale.estado === 'DEVUELTA_TOTAL' ? 'label-devuelta-total' : 'label-cancelada'}
+                                                        style={{ width: '100%', textAlign: 'center' }}
+                                                    >
+                                                        {sale.estado === 'DEVUELTA_TOTAL' ? 'DEV. TOTAL' : 'CANCELADA'}
+                                                    </span>
                                                 ) : (
                                                     <>
                                                         {sale.estado === 'DEVUELTA_PARCIAL' && (
@@ -315,15 +355,23 @@ export default function SalesHistoryPage() {
                                                         <button
                                                             className="btn-return"
                                                             onClick={() => setSaleToReturn(sale)}
-                                                            title="Registrar devolución parcial"
+                                                            title="Registrar devolución parcial o total"
                                                         >
                                                             ↩ Devolver
                                                         </button>
-                                                        {sale.estado !== 'DEVUELTA_PARCIAL' && (
-                                                            <button className="btn-delete" onClick={() => setSaleToCancel(sale.id)}>
-                                                                ❌ Anular
-                                                            </button>
-                                                        )}
+                                                        {sale.estado !== 'DEVUELTA_PARCIAL' && (() => {
+                                                            const anularLocked = !isSupervisor && toDateKeyArgentina(sale.fecha) < getTodayArgentina();
+                                                            return (
+                                                                <button
+                                                                    className="btn-delete"
+                                                                    disabled={isLoadingCancelInfo || anularLocked}
+                                                                    title={anularLocked ? 'Solo un Administrador o Dueño puede anular ventas de días anteriores.' : 'Anular venta'}
+                                                                    onClick={() => openAnularModal(sale)}
+                                                                >
+                                                                    ❌ Anular
+                                                                </button>
+                                                            );
+                                                        })()}
                                                     </>
                                                 )}
                                             </div>
@@ -384,12 +432,15 @@ export default function SalesHistoryPage() {
                 onSuccess={loadSales}
             />
 
-            <CancellationModal
-                isOpen={!!saleToCancel}
-                title="Anular Venta"
-                message="¿Está seguro de que desea anular esta venta? Esta acción devolverá el stock y anulará los pagos/deudas. No se puede deshacer."
+            <ReversalChoiceModal
+                isOpen={!!cancelModalData}
+                title={`Anular Venta #${cancelModalData?.sale?.id || ''}`}
+                clientName={cancelModalData?.sale?.clienteNombre || 'Consumidor Final'}
+                totalAmount={cancelModalData?.sale?.totalVenta ?? 0}
+                liquidPaid={cancelModalData?.liquidPaid ?? 0}
+                hasRegisteredClient={cancelModalData?.hasRegisteredClient ?? false}
                 onConfirm={confirmAnularVenta}
-                onCancel={() => setSaleToCancel(null)}
+                onCancel={() => setCancelModalData(null)}
                 isSubmitting={isCancelling}
             />
         </div>

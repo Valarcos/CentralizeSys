@@ -20,9 +20,10 @@ vi.mock('react-hot-toast', () => ({
 }));
 
 const paymentMethods = [
-    { id: 1, descripcion: 'Efectivo', activo: true },
-    { id: 2, descripcion: 'Transferencia L. E.', activo: true },
-    { id: 5, descripcion: 'Cheque', activo: true }
+    { id: 1, descripcion: 'Efectivo', acronimo: 'EFEC', activo: true },
+    { id: 2, descripcion: 'Transferencia L. E.', acronimo: 'TBLE', activo: true },
+    { id: 5, descripcion: 'Cheque', acronimo: 'CHQ', activo: true },
+    { id: 6, descripcion: 'Devolución', acronimo: 'DEVOLUCION', activo: false }
 ];
 
 const ventaItem = {
@@ -33,6 +34,7 @@ const ventaItem = {
 describe('CobrarChequesModal', () => {
     beforeEach(() => {
         vi.resetAllMocks();
+        localStorage.setItem('userRole', 'ADMIN');
     });
 
     it('renders PENDIENTE, COBRADO, and ANULADA installments with distinct undo and annul actions', async () => {
@@ -226,5 +228,34 @@ describe('CobrarChequesModal', () => {
 
         resolvePost({});
         await waitFor(() => expect(screen.getByText('COBRADO')).toBeInTheDocument());
+    });
+
+    it('Pattern A: disables Deshacer and Anular on prior-day COBRADO cheque for EMPLEADO and hides DEVOLUCION method', async () => {
+        localStorage.setItem('userRole', 'EMPLEADO');
+        api.get.mockResolvedValueOnce({
+            data: [
+                { id: 85, monto: 50000, fechaCobro: '2099-11-20', estado: 'PENDIENTE' },
+                { id: 86, monto: 25000, fechaCobro: '2026-10-01', fechaPagoCobro: '2026-10-01T14:00:00', estado: 'COBRADO', metodoPagoNombre: 'Efectivo' }
+            ]
+        });
+
+        render(
+            <CobrarChequesModal
+                isOpen={true}
+                onClose={vi.fn()}
+                onSuccess={vi.fn()}
+                ventaItem={ventaItem}
+                paymentMethods={paymentMethods}
+            />
+        );
+
+        await waitFor(() => expect(screen.getByText('COBRADO')).toBeInTheDocument());
+        expect(screen.queryByRole('option', { name: 'Devolución' })).not.toBeInTheDocument();
+
+        const undoBtn = screen.getByRole('button', { name: /Deshacer cobro de \$25000\.00/i });
+        const annulBtn = screen.getByRole('button', { name: /Anular cheque de \$25000\.00/i });
+        expect(undoBtn).toBeDisabled();
+        expect(annulBtn).toBeDisabled();
+        expect(undoBtn).toHaveAttribute('title', expect.stringContaining('Administrador o Dueño'));
     });
 });

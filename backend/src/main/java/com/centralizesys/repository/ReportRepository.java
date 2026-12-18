@@ -1,10 +1,14 @@
 package com.centralizesys.repository;
 
+import com.centralizesys.util.Constants;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.Month;
 import java.util.List;
 import java.util.Map;
 
@@ -13,344 +17,452 @@ public class ReportRepository {
 
     private final NamedParameterJdbcTemplate namedJdbcTemplate;
 
-    private static final String FECHA_FIELD = ":fechaField";
     private static final String INGRESOS_TOTALES = "ingresos_totales";
     private static final String GANANCIA_NETA = "ganancia_neta";
-    private static final String FECHA_CREACION = "vp.fecha_creacion";
+    private static final String PARAM_START_DATETIME = "startDateTime";
+    private static final String PARAM_END_DATETIME = "endDateTime";
 
 
     public ReportRepository(JdbcTemplate jdbcTemplate) {
         this.namedJdbcTemplate = new NamedParameterJdbcTemplate(jdbcTemplate);
     }
 
-    // --- LEGACY REPORT METHODS (preserved, still used by existing endpoints) ---
+    // --- SARGable ART DATE RANGE HELPERS ---
+
+    private record ArtDateRange(LocalDateTime startDateTime, LocalDateTime endDateTime) {}
+
+    private ArtDateRange buildArtDateRange(Integer year, Integer month, Integer day) {
+        if (day != null && month != null) {
+            LocalDate d = LocalDate.of(year, month, day);
+            return new ArtDateRange(d.atStartOfDay(), d.plusDays(1).atStartOfDay());
+        }
+        if (month != null) {
+            LocalDate firstOfMonth = LocalDate.of(year, month, 1);
+            return new ArtDateRange(firstOfMonth.atStartOfDay(), firstOfMonth.plusMonths(1).atStartOfDay());
+        }
+        LocalDate firstOfYear = LocalDate.of(year, Month.JANUARY, 1);
+        return new ArtDateRange(firstOfYear.atStartOfDay(), firstOfYear.plusYears(1).atStartOfDay());
+    }
+
+    private MapSqlParameterSource buildRangeParams(ArtDateRange range) {
+        return new MapSqlParameterSource()
+                .addValue(PARAM_START_DATETIME, range.startDateTime())
+                .addValue(PARAM_END_DATETIME, range.endDateTime());
+    }
+
+    private Double round2(Double value) {
+        if (value == null) return 0.0;
+        return Math.round(value * 100.0) / 100.0;
+    }
+
+    // --- LEGACY ENDPOINT CONSISTENCY (/api/reportes/ganancias) ---
 
     public List<Map<String, Object>> getGananciasMensuales(int year) {
+        ArtDateRange range = buildArtDateRange(year, null, null);
+        // TODO(EPIC): Align return map with EPIC GananciaMesResponse DTO when EPIC merges.
         String sql = """
-            WITH DetallesAgrupados AS (
-                SELECT
-                    d.venta_id,
-                    COALESCE(SUM(d.costo_snapshot * (d.cantidad - COALESCE(
-                        (SELECT SUM(cantidad_devuelta) FROM devoluciones_venta WHERE detalle_venta_id = d.id), 0
-                    ))), 0.0) as cogs_venta
+            WITH GrossDetalles AS (
+                SELECT d.venta_id,
+                       COALESCE(SUM(d.costo_snapshot * d.cantidad), 0.0) AS cogs_bruto
                 FROM detalles_venta d
                 WHERE d.anulado = false OR d.anulado IS NULL
                 GROUP BY d.venta_id
+            ),
+            PriorReturnsPerSale AS (
+                SELECT dv.venta_id,
+                       COALESCE(SUM(dv.monto_reembolsado), 0.0) AS monto_dev,
+                       COALESCE(SUM(COALESCE(d.costo_snapshot, 0.0) * dv.cantidad_devuelta), 0.0) AS cogs_dev
+                FROM devoluciones_venta dv
+                JOIN detalles_venta d ON dv.detalle_venta_id = d.id
+                GROUP BY dv.venta_id
+            ),
+            Events AS (
+                -- 1. Finalized commercial deliveries on v.fecha
+                SELECT DATE_TRUNC('month', v.fecha) AS mes,
+                       v.total_venta AS ingreso_delta,
+                       COALESCE(gd.cogs_bruto, 0.0) AS cogs_delta
+                FROM ventas v
+                LEFT JOIN GrossDetalles gd ON gd.venta_id = v.id
+                WHERE (v.estado IN ('ACTIVA', 'DEVUELTA_PARCIAL', 'DEVUELTA_TOTAL')
+                       OR (v.estado = 'ANULADA' AND v.fecha_anulacion IS NOT NULL))
+                  AND v.fecha >= :startDateTime AND v.fecha < :endDateTime
+                UNION ALL
+                -- 2. Partial/full returns on dv.fecha_devolucion
+                SELECT DATE_TRUNC('month', dv.fecha_devolucion) AS mes,
+                       -dv.monto_reembolsado AS ingreso_delta,
+                       -(COALESCE(d.costo_snapshot, 0.0) * dv.cantidad_devuelta) AS cogs_delta
+                FROM devoluciones_venta dv
+                JOIN detalles_venta d ON dv.detalle_venta_id = d.id
+                JOIN ventas v ON dv.venta_id = v.id
+                WHERE v.estado NOT IN ('PENDIENTE', 'CANCELADA_PENDIENTE')
+                  AND NOT (v.estado = 'ANULADA' AND v.fecha_anulacion IS NULL)
+                  AND dv.fecha_devolucion >= :startDateTime AND dv.fecha_devolucion < :endDateTime
+                UNION ALL
+                -- 3. Historical annulments on v.fecha_anulacion (un-returned remaining net)
+                SELECT DATE_TRUNC('month', v.fecha_anulacion) AS mes,
+                       -(v.total_venta - COALESCE(pr.monto_dev, 0.0)) AS ingreso_delta,
+                       -(COALESCE(gd.cogs_bruto, 0.0) - COALESCE(pr.cogs_dev, 0.0)) AS cogs_delta
+                FROM ventas v
+                LEFT JOIN GrossDetalles gd ON gd.venta_id = v.id
+                LEFT JOIN PriorReturnsPerSale pr ON pr.venta_id = v.id
+                WHERE v.estado = 'ANULADA'
+                  AND v.fecha_anulacion IS NOT NULL
+                  AND v.fecha_anulacion >= :startDateTime AND v.fecha_anulacion < :endDateTime
             )
-            SELECT
-                DATE_TRUNC('month', v.fecha) as mes,
-                SUM(v.total_venta) - COALESCE(SUM((
-                     SELECT SUM(dv.monto_reembolsado) FROM devoluciones_venta dv WHERE dv.venta_id = v.id
-                )), 0.0) as ingresos_totales,
-                SUM(d.cogs_venta) as cogs,
-                (SUM(v.total_venta) - COALESCE(SUM((SELECT SUM(dv.monto_reembolsado) FROM devoluciones_venta dv WHERE dv.venta_id = v.id)), 0.0) - SUM(d.cogs_venta)) as ganancia_neta,
-                ((SUM(v.total_venta) - COALESCE(SUM((SELECT SUM(dv.monto_reembolsado) FROM devoluciones_venta dv WHERE dv.venta_id = v.id)), 0.0) - SUM(d.cogs_venta)) / NULLIF(SUM(v.total_venta) - COALESCE(SUM((SELECT SUM(dv.monto_reembolsado) FROM devoluciones_venta dv WHERE dv.venta_id = v.id)), 0.0), 0)) * 100 as margen_porcentaje
-            FROM ventas v
-            LEFT JOIN DetallesAgrupados d ON v.id = d.venta_id
-            WHERE v.estado NOT IN ('ANULADA', 'PENDIENTE', 'CANCELADA_PENDIENTE')
-              AND EXTRACT(YEAR FROM v.fecha) = :year
-            GROUP BY DATE_TRUNC('month', v.fecha)
+            SELECT mes,
+                   ROUND(SUM(ingreso_delta)::numeric, 2) AS ingresos_totales,
+                   ROUND(SUM(cogs_delta)::numeric, 2) AS cogs,
+                   ROUND((SUM(ingreso_delta) - SUM(cogs_delta))::numeric, 2) AS ganancia_neta,
+                   CASE WHEN SUM(ingreso_delta) = 0 THEN 0.0
+                        ELSE ((SUM(ingreso_delta) - SUM(cogs_delta)) / SUM(ingreso_delta)) * 100.0
+                   END AS margen_porcentaje
+            FROM Events
+            GROUP BY mes
+            HAVING ROUND(SUM(ingreso_delta)::numeric, 2) != 0 OR ROUND(SUM(cogs_delta)::numeric, 2) != 0
             ORDER BY mes ASC
         """;
-
-        MapSqlParameterSource params = new MapSqlParameterSource("year", year);
-        return namedJdbcTemplate.queryForList(sql, params);
+        return namedJdbcTemplate.queryForList(sql, buildRangeParams(range));
     }
 
     public Map<String, Object> getGananciaPorMes(int year, int month) {
-        String sql = """
-            WITH DetallesAgrupados AS (
-                SELECT
-                    d.venta_id,
-                    COALESCE(SUM(d.costo_snapshot * (d.cantidad - COALESCE(
-                        (SELECT SUM(cantidad_devuelta) FROM devoluciones_venta WHERE detalle_venta_id = d.id), 0
-                    ))), 0.0) as cogs_venta
-                FROM detalles_venta d
-                WHERE d.anulado = false OR d.anulado IS NULL
-                GROUP BY d.venta_id
-            )
-            SELECT
-                SUM(v.total_venta) - COALESCE(SUM((
-                     SELECT SUM(dv.monto_reembolsado) FROM devoluciones_venta dv WHERE dv.venta_id = v.id
-                )), 0.0) as ingresos_totales,
-                SUM(d.cogs_venta) as cogs,
-                (SUM(v.total_venta) - COALESCE(SUM((SELECT SUM(dv.monto_reembolsado) FROM devoluciones_venta dv WHERE dv.venta_id = v.id)), 0.0) - SUM(d.cogs_venta)) as ganancia_neta,
-                ((SUM(v.total_venta) - COALESCE(SUM((SELECT SUM(dv.monto_reembolsado) FROM devoluciones_venta dv WHERE dv.venta_id = v.id)), 0.0) - SUM(d.cogs_venta)) / NULLIF(SUM(v.total_venta) - COALESCE(SUM((SELECT SUM(dv.monto_reembolsado) FROM devoluciones_venta dv WHERE dv.venta_id = v.id)), 0.0), 0)) * 100 as margen_porcentaje
-            FROM ventas v
-            LEFT JOIN DetallesAgrupados d ON v.id = d.venta_id
-            WHERE v.estado NOT IN ('ANULADA', 'PENDIENTE', 'CANCELADA_PENDIENTE')
-              AND EXTRACT(YEAR FROM v.fecha) = :year
-              AND EXTRACT(MONTH FROM v.fecha) = :month
-        """;
-
-        MapSqlParameterSource params = new MapSqlParameterSource("year", year);
-        params.addValue("month", month);
-
-        List<Map<String, Object>> result = namedJdbcTemplate.queryForList(sql, params);
-        if (result.isEmpty() || result.getFirst().get(INGRESOS_TOTALES) == null) {
-            return Map.of(
-                    INGRESOS_TOTALES, 0.0,
-                    "cogs", 0.0,
-                    GANANCIA_NETA, 0.0,
-                    "margen_ganancia_pct", 0.0
-            );
-        }
-
-        Map<String, Object> row = result.getFirst();
+        ArtDateRange range = buildArtDateRange(year, month, null);
+        CommercialAgg agg = queryCommercialAgg(range);
+        Double ganancia = round2(agg.ingresos() - agg.cogs());
+        Double margen = agg.ingresos() == 0.0 ? 0.0 : (ganancia / agg.ingresos()) * 100.0;
         return Map.of(
-                INGRESOS_TOTALES, row.get(INGRESOS_TOTALES),
-                "cogs", row.get("cogs"),
-                GANANCIA_NETA, row.get(GANANCIA_NETA),
-                "margen_ganancia_pct", row.get("margen_porcentaje") != null ? row.get("margen_porcentaje") : 0.0
+                INGRESOS_TOTALES, agg.ingresos(),
+                "cogs", agg.cogs(),
+                GANANCIA_NETA, ganancia,
+                "margen_ganancia_pct", margen
         );
     }
 
-    // --- PHASE 5: UNIFIED STATISTICS (Rendimiento Comercial + Flujo de Caja) ---
+    // --- UNIFIED 3-LENS STATISTICS ---
 
     /**
-     * Calculates unified statistics for a given time period.
+     * Calculates the unified 3-lens statistics for a given ART period (yearly, monthly or daily).
      *
-     * Supports three granularities:
-     *   - Yearly  (year only, month=null, day=null)
-     *   - Monthly (year + month, day=null)
-     *   - Daily   (year + month + day)
-     *
-     * Returns a strongly-typed DTO with two sub-objects:
-     *   "rendimientoComercial" — Accrual-basis commercial performance.
-     *   "flujoDeCaja"          — Cash-basis flow of actual money received/spent.
-     *
-     * @param year  The target year (required).
-     * @param month The target month (1-12, nullable for yearly queries).
-     * @param day   The target day (nullable for monthly/yearly queries).
-     * @return ReportesEstadisticasDTO containing the two nested result objects.
+     * Lens 1 (Rendimiento Comercial, accrual): sales on v.fecha, net of returns (dv.fecha_devolucion)
+     *        and cross-day annulments (v.fecha_anulacion).
+     * Lens 2 (Flujo de Caja, cash): money that actually moved in the period, including contra-entries.
+     * Lens 3 (Estado Actual, snapshot): unfiltered pending orders, debts and cheques.
      */
     public com.centralizesys.model.sales.ReportesEstadisticasDTO getEstadisticas(Integer year, Integer month, Integer day) {
-        MapSqlParameterSource params = buildDateParams(year, month, day);
-        String dateFilter = buildDateFilter(month, day);
-
-        com.centralizesys.model.sales.ReportesEstadisticasDTO.RendimientoComercial rendimientoComercial = queryRendimientoComercial(dateFilter, params);
-        com.centralizesys.model.sales.ReportesEstadisticasDTO.FlujoDeCaja flujoDeCaja = queryFlujoDeCaja(dateFilter, params);
-
-        return new com.centralizesys.model.sales.ReportesEstadisticasDTO(rendimientoComercial, flujoDeCaja);
+        ArtDateRange range = buildArtDateRange(year, month, day);
+        return new com.centralizesys.model.sales.ReportesEstadisticasDTO(
+                queryRendimientoComercial(range),
+                queryFlujoDeCaja(range)
+        );
     }
 
-    /**
-     * Queries the accrual-basis commercial performance.
-     * Revenue = full sale totals (regardless of how much was actually collected).
-     * COGS    = costo_snapshot * cantidad summed from detalles_venta.
-     * Debts   = outstanding monto_deuda for PENDIENTE/PARCIAL debts in the period.
-     */
-    @SuppressWarnings("java:S2077")
-    private com.centralizesys.model.sales.ReportesEstadisticasDTO.RendimientoComercial queryRendimientoComercial(String dateFilter, MapSqlParameterSource params) {
-        // Revenue and COGS from active sales
-        String revenueSql = """
-            WITH DetallesAgrupados AS (
-                SELECT
-                    d.venta_id,
-                    COALESCE(SUM(d.costo_snapshot * (d.cantidad - COALESCE(
-                        (SELECT SUM(cantidad_devuelta) FROM devoluciones_venta WHERE detalle_venta_id = d.id), 0
-                    ))), 0.0) as cogs_venta,
-                    COALESCE(SUM(d.cantidad - COALESCE(
-                        (SELECT SUM(cantidad_devuelta) FROM devoluciones_venta WHERE detalle_venta_id = d.id), 0
-                    )), 0) as qty_vendida
+    private record CommercialAgg(
+            Double ingresos,
+            Double cogs,
+            Long qty,
+            Double ingresosBrutos,
+            Double reversasIngresos,
+            Double costoBruto,
+            Double recuperoCosto,
+            Long unidadesVendidasBrutas,
+            Long unidadesDevueltas
+    ) {}
+
+    private CommercialAgg queryCommercialAgg(ArtDateRange range) {
+        MapSqlParameterSource params = buildRangeParams(range);
+        String grossSql = """
+            WITH GrossDetalles AS (
+                SELECT d.venta_id,
+                       COALESCE(SUM(d.costo_snapshot * d.cantidad), 0.0) AS cogs_bruto,
+                       COALESCE(SUM(d.cantidad), 0) AS qty_bruta
                 FROM detalles_venta d
                 WHERE d.anulado = false OR d.anulado IS NULL
                 GROUP BY d.venta_id
             )
-            SELECT
-                COALESCE(SUM(v.total_venta), 0.0) - COALESCE(SUM((
-                     SELECT SUM(dv.monto_reembolsado) FROM devoluciones_venta dv WHERE dv.venta_id = v.id
-                )), 0.0) AS ingresos_ventas,
-                COALESCE(SUM(d.cogs_venta), 0.0) AS costo_total_vendido,
-                COALESCE(SUM(d.qty_vendida), 0)              AS productos_vendidos
+            SELECT COALESCE(SUM(v.total_venta), 0.0) AS ingresos_bruto,
+                   COALESCE(SUM(gd.cogs_bruto), 0.0) AS cogs_bruto,
+                   COALESCE(SUM(gd.qty_bruta), 0) AS qty_bruta
             FROM ventas v
-            LEFT JOIN DetallesAgrupados d ON v.id = d.venta_id
-            WHERE v.estado NOT IN ('ANULADA', 'PENDIENTE', 'CANCELADA_PENDIENTE')
-        """ + dateFilter.replace(FECHA_FIELD, "v.fecha");
+            LEFT JOIN GrossDetalles gd ON gd.venta_id = v.id
+            WHERE (v.estado IN ('ACTIVA', 'DEVUELTA_PARCIAL', 'DEVUELTA_TOTAL')
+                   OR (v.estado = 'ANULADA' AND v.fecha_anulacion IS NOT NULL))
+              AND v.fecha >= :startDateTime AND v.fecha < :endDateTime
+        """;
+        String returnsSql = """
+            SELECT COALESCE(SUM(dv.monto_reembolsado), 0.0) AS monto_dev,
+                   COALESCE(SUM(COALESCE(d.costo_snapshot, 0.0) * dv.cantidad_devuelta), 0.0) AS cogs_dev,
+                   COALESCE(SUM(dv.cantidad_devuelta), 0) AS qty_dev
+            FROM devoluciones_venta dv
+            JOIN detalles_venta d ON dv.detalle_venta_id = d.id
+            JOIN ventas v ON dv.venta_id = v.id
+            WHERE v.estado NOT IN ('PENDIENTE', 'CANCELADA_PENDIENTE')
+              AND NOT (v.estado = 'ANULADA' AND v.fecha_anulacion IS NULL)
+              AND dv.fecha_devolucion >= :startDateTime AND dv.fecha_devolucion < :endDateTime
+        """;
+        String annulsSql = """
+            WITH GrossDetalles AS (
+                SELECT d.venta_id,
+                       COALESCE(SUM(d.costo_snapshot * d.cantidad), 0.0) AS cogs_bruto,
+                       COALESCE(SUM(d.cantidad), 0) AS qty_bruta
+                FROM detalles_venta d
+                WHERE d.anulado = false OR d.anulado IS NULL
+                GROUP BY d.venta_id
+            ),
+            PriorReturnsPerSale AS (
+                SELECT dv.venta_id,
+                       COALESCE(SUM(dv.monto_reembolsado), 0.0) AS monto_dev,
+                       COALESCE(SUM(COALESCE(d.costo_snapshot, 0.0) * dv.cantidad_devuelta), 0.0) AS cogs_dev,
+                       COALESCE(SUM(dv.cantidad_devuelta), 0) AS qty_dev
+                FROM devoluciones_venta dv
+                JOIN detalles_venta d ON dv.detalle_venta_id = d.id
+                GROUP BY dv.venta_id
+            )
+            SELECT COALESCE(SUM(v.total_venta - COALESCE(pr.monto_dev, 0.0)), 0.0) AS ingresos_annul,
+                   COALESCE(SUM(COALESCE(gd.cogs_bruto, 0.0) - COALESCE(pr.cogs_dev, 0.0)), 0.0) AS cogs_annul,
+                   COALESCE(SUM(COALESCE(gd.qty_bruta, 0) - COALESCE(pr.qty_dev, 0)), 0) AS qty_annul
+            FROM ventas v
+            LEFT JOIN GrossDetalles gd ON gd.venta_id = v.id
+            LEFT JOIN PriorReturnsPerSale pr ON pr.venta_id = v.id
+            WHERE v.estado = 'ANULADA'
+              AND v.fecha_anulacion IS NOT NULL
+              AND v.fecha_anulacion >= :startDateTime AND v.fecha_anulacion < :endDateTime
+        """;
 
-        // Products purchased (compras) in the same period
+        Map<String, Object> grossRow = namedJdbcTemplate.queryForMap(grossSql, params);
+        Map<String, Object> retRow = namedJdbcTemplate.queryForMap(returnsSql, params);
+        Map<String, Object> annulRow = namedJdbcTemplate.queryForMap(annulsSql, params);
+
+        Double ingresosBrutos = round2(safeDouble(grossRow, "ingresos_bruto"));
+        Double reversasIngresos = round2(-(safeDouble(retRow, "monto_dev") + safeDouble(annulRow, "ingresos_annul")));
+        Double netIngresos = round2(ingresosBrutos + reversasIngresos);
+
+        Double costoBruto = round2(safeDouble(grossRow, "cogs_bruto"));
+        Double recuperoCosto = round2(-(safeDouble(retRow, "cogs_dev") + safeDouble(annulRow, "cogs_annul")));
+        Double netCogs = round2(costoBruto + recuperoCosto);
+
+        Long unidadesVendidasBrutas = safeLong(grossRow, "qty_bruta");
+        Long unidadesDevueltas = safeLong(retRow, "qty_dev") + safeLong(annulRow, "qty_annul");
+        Long netQty = unidadesVendidasBrutas - unidadesDevueltas;
+
+        return new CommercialAgg(
+                netIngresos, netCogs, netQty,
+                ingresosBrutos, reversasIngresos,
+                costoBruto, recuperoCosto,
+                unidadesVendidasBrutas, unidadesDevueltas
+        );
+    }
+
+    private com.centralizesys.model.sales.ReportesEstadisticasDTO.RendimientoComercial queryRendimientoComercial(ArtDateRange range) {
+        CommercialAgg agg = queryCommercialAgg(range);
+        MapSqlParameterSource params = buildRangeParams(range);
+
         String purchaseSql = """
             SELECT COALESCE(SUM(dc.cantidad), 0) AS productos_comprados
             FROM compras c
             JOIN detalles_compra dc ON c.id = dc.compra_id
-        """ + buildCompraDateFilter(dateFilter);
-
-        // Outstanding debts — note: we report ALL currently pending debts regardless of period
-        // to give an accurate current-state picture for the dashboard.
-        String debtSql = """
-            SELECT 
-                COALESCE((SELECT SUM(monto_deuda) FROM deudores WHERE estado IN ('PENDIENTE', 'PARCIAL')), 0.0) AS deudas_cta_cte,
-                COALESCE((SELECT SUM(monto) FROM alertas_cheques WHERE estado = 'PENDIENTE' AND fecha_cobro >= CURRENT_DATE), 0.0) AS cheques_por_cobrar,
-                COALESCE((SELECT SUM(monto) FROM alertas_cheques WHERE estado = 'PENDIENTE' AND fecha_cobro < CURRENT_DATE), 0.0) AS cheques_expirados
+            WHERE c.fecha >= :startDateTime AND c.fecha < :endDateTime
         """;
+        Long productosComprados = namedJdbcTemplate.queryForObject(purchaseSql, params, Long.class);
 
-        String pendingOrdersSql = """
-            SELECT COALESCE(SUM(vp.total_venta), 0.0) AS ventas_pendientes
+        // Lens 3 Snapshot 1: Unfiltered receivables (uses bound ART today instead of session CURRENT_DATE)
+        String debtSql = """
+            SELECT
+                COALESCE((SELECT SUM(monto_deuda) FROM deudores WHERE estado IN ('PENDIENTE', 'PARCIAL')), 0.0) AS deudas_cta_cte,
+                COALESCE((SELECT SUM(monto) FROM alertas_cheques WHERE estado = 'PENDIENTE' AND fecha_cobro >= :today), 0.0) AS cheques_por_cobrar,
+                COALESCE((SELECT SUM(monto) FROM alertas_cheques WHERE estado = 'PENDIENTE' AND fecha_cobro < :today), 0.0) AS cheques_expirados
+        """;
+        Map<String, Object> deudasRow = namedJdbcTemplate.queryForMap(
+                debtSql, new MapSqlParameterSource("today", Constants.todayArt()));
+
+        // Lens 3 Snapshot 2: Unfiltered open pending orders pipeline (net unpaid balance + bruto + señas)
+        String pendingSnapshotSql = """
+            SELECT COUNT(*) AS pedidos_count,
+                   COALESCE(SUM(vp.total_venta), 0.0) AS bruto_total,
+                   COALESCE(SUM(
+                       COALESCE((
+                           SELECT SUM(pv.monto)
+                           FROM pagos_venta pv
+                           JOIN metodos_pago mp ON pv.metodo_pago_id = mp.id
+                           WHERE pv.venta_id = vp.id AND pv.anulado = false
+                             AND mp.acronimo NOT IN ('DEVOLUCION', 'AJUSTE')
+                       ), 0.0) +
+                       COALESCE((
+                           SELECT SUM(ac.monto)
+                           FROM alertas_cheques ac
+                           WHERE ac.venta_id = vp.id AND ac.estado = 'PENDIENTE'
+                             AND (ac.tipo_origen IS NULL OR ac.tipo_origen != 'DEUDA_FIADO')
+                       ), 0.0)
+                   ), 0.0) AS senas_total
             FROM ventas vp
             WHERE vp.estado = 'PENDIENTE'
-        """ + dateFilter.replace(FECHA_FIELD, FECHA_CREACION);
-
-        // Payments on pending orders in the period
-        String pagosPendingOrdersSql = """
-            SELECT (
-                COALESCE((
-                    SELECT SUM(pv.monto) 
-                    FROM pagos_venta pv 
-                    JOIN ventas vp ON pv.venta_id = vp.id 
-                    WHERE vp.estado = 'PENDIENTE' AND pv.anulado = false 
-                    """ + dateFilter.replace(FECHA_FIELD, FECHA_CREACION) + """
-                ), 0.0) +
-                COALESCE((
-                    SELECT SUM(ac.monto) 
-                    FROM alertas_cheques ac 
-                    JOIN ventas vp ON ac.venta_id = vp.id 
-                    WHERE vp.estado = 'PENDIENTE' AND ac.estado = 'PENDIENTE' 
-                    """ + dateFilter.replace(FECHA_FIELD, FECHA_CREACION) + """
-                ), 0.0)
-            ) AS pagos_pendientes
         """;
+        Map<String, Object> pendingRow = namedJdbcTemplate.queryForMap(pendingSnapshotSql, new MapSqlParameterSource());
 
-        List<Map<String, Object>> revenueResult   = namedJdbcTemplate.queryForList(revenueSql, params);
-        List<Map<String, Object>> purchaseResult  = namedJdbcTemplate.queryForList(purchaseSql, params);
-        List<Map<String, Object>> deudasResult    = namedJdbcTemplate.queryForList(debtSql, new MapSqlParameterSource());
-        Double pendingOrders                      = namedJdbcTemplate.queryForObject(pendingOrdersSql, params, Double.class);
-        Double pagosPending                       = namedJdbcTemplate.queryForObject(pagosPendingOrdersSql, params, Double.class);
+        Double deudasCtaCte = round2(safeDouble(deudasRow, "deudas_cta_cte"));
+        Double chequesPorCobrar = round2(safeDouble(deudasRow, "cheques_por_cobrar"));
+        Double chequesExpirados = round2(safeDouble(deudasRow, "cheques_expirados"));
+        Double deudasTotal = round2(deudasCtaCte + chequesPorCobrar + chequesExpirados);
 
-        Map<String, Object> revenueRow  = revenueResult.isEmpty()  ? Map.of() : revenueResult.getFirst();
-        Map<String, Object> purchaseRow = purchaseResult.isEmpty() ? Map.of() : purchaseResult.getFirst();
-        Map<String, Object> deudasRow   = deudasResult.isEmpty()   ? Map.of() : deudasResult.getFirst();
-
-        double deudasCtaCte          = safeDouble(deudasRow, "deudas_cta_cte");
-        double chequesPorCobrar      = safeDouble(deudasRow, "cheques_por_cobrar");
-        double chequesExpirados      = safeDouble(deudasRow, "cheques_expirados");
-        double deudasTotal           = deudasCtaCte + chequesPorCobrar + chequesExpirados;
-
-        double pagosPendingVal       = pagosPending != null ? pagosPending : 0.0;
-        double ingresosVentas        = safeDouble(revenueRow, "ingresos_ventas") + pagosPendingVal;
-        double ventasPendientesVal   = (pendingOrders != null ? pendingOrders : 0.0) - pagosPendingVal;
-        double ventasTotalesProyect  = Math.round((ingresosVentas + ventasPendientesVal) * 100.0) / 100.0;
+        Long pedidosCount = safeLong(pendingRow, "pedidos_count");
+        Double pedidosBruto = round2(safeDouble(pendingRow, "bruto_total"));
+        Double pedidosSenas = round2(safeDouble(pendingRow, "senas_total"));
+        Double pedidosNetoPorCobrar = round2(pedidosBruto - pedidosSenas);
 
         return new com.centralizesys.model.sales.ReportesEstadisticasDTO.RendimientoComercial(
-                ingresosVentas,
-                safeDouble(revenueRow, "costo_total_vendido"),
-                safeLong(revenueRow, "productos_vendidos"),
-                safeLong(purchaseRow, "productos_comprados"),
+                agg.ingresos(),
+                agg.cogs(),
+                agg.qty(),
+                productosComprados != null ? productosComprados : 0L,
                 deudasTotal,
                 deudasCtaCte,
                 chequesPorCobrar,
                 chequesExpirados,
-                ventasPendientesVal,
-                ventasTotalesProyect
+                pedidosNetoPorCobrar,
+                pedidosBruto,
+                pedidosSenas,
+                pedidosCount,
+                agg.ingresosBrutos(),
+                agg.reversasIngresos(),
+                agg.costoBruto(),
+                agg.recuperoCosto(),
+                agg.unidadesVendidasBrutas(),
+                agg.unidadesDevueltas()
         );
     }
 
-    /**
-     * Queries the cash-basis flow of actual money.
-     * <p>
-     * Cash IN sources (combined via UNION ALL):
-     *   1. pagos_venta   — payments on finalized regular sales.
-     *   2. pagos_deuda   — payments on outstanding debts.
-     *   3. pagos_venta_pendiente — deposits on pending orders.
-     * <p>
-     * Cash OUT:
-     *   compras.total_compra — actual money spent purchasing inventory.
-     * <p>
-     * The date filter applies to the PAYMENT timestamp, not the sale date.
-     * This ensures cash flow reflects WHEN money actually moved.
-     */
-    @SuppressWarnings("java:S2077")
-    private com.centralizesys.model.sales.ReportesEstadisticasDTO.FlujoDeCaja queryFlujoDeCaja(String dateFilter, MapSqlParameterSource params) {
-        // Cash In: payments on finalized sales + debt payments + pending sale deposits
-        String cashInSql = """
-            SELECT COALESCE(SUM(monto_total), 0.0) AS ingresos_efectivo
-            FROM (
-                SELECT pv.monto AS monto_total
+    private com.centralizesys.model.sales.ReportesEstadisticasDTO.FlujoDeCaja queryFlujoDeCaja(ArtDateRange range) {
+        MapSqlParameterSource params = buildRangeParams(range);
+        params.addValue("startDate", range.startDateTime().toLocalDate());
+        params.addValue("endDate", range.endDateTime().toLocalDate());
+
+        String cashInBreakdownSql = """
+            WITH FilteredPagosVenta AS (
+                SELECT pv.es_sena, pv.es_cheque, pv.monto, pv.fecha_pago, pv.anulado, pv.fecha_anulacion
                 FROM pagos_venta pv
                 JOIN ventas v ON pv.venta_id = v.id
                 JOIN metodos_pago mp ON pv.metodo_pago_id = mp.id
-                WHERE v.estado NOT IN ('ANULADA', 'CANCELADA_PENDIENTE') AND pv.anulado = false AND mp.acronimo != 'SALDO'
-            """ + buildJoinDateFilter("pv.fecha_pago", dateFilter) + """
-                UNION ALL
-                SELECT pd.monto AS monto_total
+                WHERE mp.acronimo NOT IN ('SALDO', 'DEVOLUCION', 'AJUSTE')
+                  AND NOT (v.estado IN ('ANULADA', 'CANCELADA_PENDIENTE') AND v.fecha_anulacion IS NULL)
+                  AND NOT (pv.anulado = true AND pv.fecha_anulacion IS NULL)
+            ),
+            VentaPagosNetos AS (
+                SELECT fpv.es_cheque,
+                       fpv.es_sena,
+                       COALESCE(SUM(CASE
+                           WHEN fpv.monto > 0 AND fpv.fecha_pago >= :startDateTime AND fpv.fecha_pago < :endDateTime
+                           THEN fpv.monto ELSE 0.0 END), 0.0) -
+                       COALESCE(SUM(CASE
+                           WHEN fpv.monto > 0 AND fpv.anulado = true AND fpv.fecha_anulacion >= :startDateTime AND fpv.fecha_anulacion < :endDateTime
+                           THEN fpv.monto ELSE 0.0 END), 0.0) AS net_amount
+                FROM FilteredPagosVenta fpv
+                GROUP BY fpv.es_cheque, fpv.es_sena
+            ),
+            ReembolsosPagosNetos AS (
+                SELECT COALESCE(SUM(CASE
+                           WHEN fpv.monto < 0 AND fpv.fecha_pago >= :startDateTime AND fpv.fecha_pago < :endDateTime
+                           THEN fpv.monto ELSE 0.0 END), 0.0) -
+                       COALESCE(SUM(CASE
+                           WHEN fpv.monto < 0 AND fpv.anulado = true AND fpv.fecha_anulacion >= :startDateTime AND fpv.fecha_anulacion < :endDateTime
+                           THEN fpv.monto ELSE 0.0 END), 0.0) AS net_reembolsos
+                FROM FilteredPagosVenta fpv
+            ),
+            DeudaPagosNetos AS (
+                SELECT pd.es_cheque,
+                       COALESCE(SUM(CASE
+                           WHEN pd.fecha_pago >= :startDateTime AND pd.fecha_pago < :endDateTime
+                           THEN pd.monto ELSE 0.0 END), 0.0) -
+                       COALESCE(SUM(CASE
+                           WHEN pd.anulado = true AND pd.fecha_anulacion >= :startDateTime AND pd.fecha_anulacion < :endDateTime
+                           THEN pd.monto ELSE 0.0 END), 0.0) AS net_deudas
                 FROM pagos_deuda pd
+                JOIN deudores d ON pd.deuda_id = d.id
                 JOIN metodos_pago mp ON pd.metodo_pago_id = mp.id
-                WHERE pd.anulado = false AND mp.acronimo != 'SALDO'
-            """ + buildJoinDateFilter("pd.fecha_pago", dateFilter) + """
-                UNION ALL
-                SELECT ac.monto AS monto_total
+                WHERE mp.acronimo NOT IN ('SALDO', 'DEVOLUCION', 'AJUSTE')
+                  AND NOT (d.estado = 'ANULADA' AND d.fecha_anulacion IS NULL)
+                  AND NOT (pd.anulado = true AND pd.fecha_anulacion IS NULL)
+                GROUP BY pd.es_cheque
+            ),
+            LegacyCheques AS (
+                SELECT COALESCE(SUM(ac.monto), 0.0) AS net_cheques
                 FROM alertas_cheques ac
-                WHERE ac.estado = 'COBRADO' AND ac.pago_venta_id IS NULL AND ac.pago_deuda_id IS NULL
-            """ + buildJoinDateFilter("ac.fecha_cobro", dateFilter) + """
-            ) AS all_cash_in
+                WHERE ac.estado = 'COBRADO'
+                  AND ac.pago_venta_id IS NULL
+                  AND ac.pago_deuda_id IS NULL
+                  AND ac.fecha_cobro >= :startDate AND ac.fecha_cobro < :endDate
+            )
+            SELECT
+                COALESCE((SELECT SUM(net_amount) FROM VentaPagosNetos WHERE es_cheque = false AND es_sena = false), 0.0) AS ingresos_contado,
+                COALESCE((SELECT SUM(net_amount) FROM VentaPagosNetos WHERE es_cheque = false AND es_sena = true), 0.0) AS senas_recibidas,
+                COALESCE((SELECT SUM(net_deudas) FROM DeudaPagosNetos WHERE es_cheque = false), 0.0) AS ingresos_deudas,
+                COALESCE((SELECT SUM(net_amount) FROM VentaPagosNetos WHERE es_cheque = true), 0.0)
+                    + COALESCE((SELECT SUM(net_deudas) FROM DeudaPagosNetos WHERE es_cheque = true), 0.0)
+                    + COALESCE((SELECT net_cheques FROM LegacyCheques), 0.0) AS ingresos_cheques,
+                COALESCE((SELECT net_reembolsos FROM ReembolsosPagosNetos), 0.0) AS reembolsos_efectivo
         """;
 
-        // Cash Out: money paid to suppliers (Inventory purchases + Import Adjustments)
-        String cashOutSql = "SELECT (\n" +
-                "    COALESCE((SELECT SUM(c.total_compra) FROM compras c WHERE 1=1 " + dateFilter.replace(FECHA_FIELD, "c.fecha") + "), 0.0) +\n" +
-                "    COALESCE((SELECT SUM(g.monto) FROM gastos_caja g WHERE g.anulado = false AND g.categoria = 'Ajuste Importación' " + buildJoinDateFilter("g.fecha_gasto", dateFilter) + "), 0.0)\n" +
-                ") AS egresos_efectivo\n";
+        // TODO(EPIC): Defect 2.9 — switch compras SUM to pagos_compra with per-compra fallback for legacy/empty pagos_compra rows.
+        String cashOutSql = """
+            SELECT
+                COALESCE((SELECT SUM(c.total_compra)
+                          FROM compras c
+                          WHERE c.fecha >= :startDateTime AND c.fecha < :endDateTime), 0.0) +
+                COALESCE((SELECT SUM(CASE
+                                     WHEN g.fecha_gasto >= :startDateTime AND g.fecha_gasto < :endDateTime
+                                     THEN g.monto ELSE 0.0 END) -
+                                 SUM(CASE
+                                     WHEN g.anulado = true AND g.fecha_anulacion >= :startDateTime AND g.fecha_anulacion < :endDateTime
+                                     THEN g.monto ELSE 0.0 END)
+                          FROM gastos_caja g
+                          WHERE g.categoria = 'Ajuste Importación'
+                            AND NOT (g.anulado = true AND g.fecha_anulacion IS NULL)), 0.0) AS egresos_efectivo
+        """;
 
-        // Cash Out: gastos varios y retiros (excluding import adjustments since they belong to inventory purchases)
         String gastosVariosSql = """
-            SELECT COALESCE(SUM(g.monto), 0.0) AS gastos_varios
+            SELECT COALESCE(SUM(CASE
+                                WHEN g.fecha_gasto >= :startDateTime AND g.fecha_gasto < :endDateTime
+                                THEN g.monto ELSE 0.0 END), 0.0) AS gastos_bruto,
+                   -COALESCE(SUM(CASE
+                                WHEN g.anulado = true AND g.fecha_anulacion >= :startDateTime AND g.fecha_anulacion < :endDateTime
+                                THEN g.monto ELSE 0.0 END), 0.0) AS gastos_anul
             FROM gastos_caja g
-            WHERE g.anulado = false AND (g.categoria IS NULL OR g.categoria != 'Ajuste Importación')
-        """ + buildJoinDateFilter("g.fecha_gasto", dateFilter);
+            WHERE (g.categoria IS NULL OR g.categoria != 'Ajuste Importación')
+              AND NOT (g.anulado = true AND g.fecha_anulacion IS NULL)
+        """;
 
-        Double cashIn = namedJdbcTemplate.queryForObject(cashInSql, params, Double.class);
+        Map<String, Object> cashInRow = namedJdbcTemplate.queryForMap(cashInBreakdownSql, params);
         Double cashOut = namedJdbcTemplate.queryForObject(cashOutSql, params, Double.class);
-        Double gastosVarios = namedJdbcTemplate.queryForObject(gastosVariosSql, params, Double.class);
+        Map<String, Object> gastosRow = namedJdbcTemplate.queryForMap(gastosVariosSql, params);
 
-        double ingresosEfectivo = cashIn != null ? cashIn : 0.0;
-        double egresosEfectivo = cashOut != null ? cashOut : 0.0;
-        double gastosVariosEfectivo = gastosVarios != null ? gastosVarios : 0.0;
-        double balanceNeto = Math.round((ingresosEfectivo - egresosEfectivo - gastosVariosEfectivo) * 100.0) / 100.0;
+        Double ingresosContado = round2(safeDouble(cashInRow, "ingresos_contado"));
+        Double senasRecibidas = round2(safeDouble(cashInRow, "senas_recibidas"));
+        Double ingresosDeudas = round2(safeDouble(cashInRow, "ingresos_deudas"));
+        Double ingresosCheques = round2(safeDouble(cashInRow, "ingresos_cheques"));
+        // Negate signed negative refund contra-entries into outflow magnitude for Dinero Saliente
+        Double reembolsosEfectivo = round2(-safeDouble(cashInRow, "reembolsos_efectivo"));
+        Double ingresosEfectivo = round2(ingresosContado + ingresosDeudas + senasRecibidas + ingresosCheques);
+        Double comprasEfectivo = round2(cashOut != null ? cashOut : 0.0);
+        Double egresosEfectivo = round2(comprasEfectivo + reembolsosEfectivo);
+        Double gastosVariosBruto = round2(safeDouble(gastosRow, "gastos_bruto"));
+        // Contra-entry convention: stored signed <= 0.0 (same as reversasIngresos / recuperoCosto)
+        // so net calculation is additive (gastosVariosBruto + gastosVariosAnulaciones), whereas UI
+        // formula tips present the intuitive conceptual expression "Registrados - Anulados".
+        Double gastosVariosAnulaciones = round2(safeDouble(gastosRow, "gastos_anul"));
+        Double gastosVariosEfectivo = round2(gastosVariosBruto + gastosVariosAnulaciones);
+        Double balanceNeto = round2(ingresosEfectivo - egresosEfectivo - gastosVariosEfectivo);
 
         return new com.centralizesys.model.sales.ReportesEstadisticasDTO.FlujoDeCaja(
                 ingresosEfectivo,
                 egresosEfectivo,
                 gastosVariosEfectivo,
-                balanceNeto
+                balanceNeto,
+                ingresosContado,
+                ingresosDeudas,
+                senasRecibidas,
+                reembolsosEfectivo,
+                comprasEfectivo,
+                gastosVariosBruto,
+                gastosVariosAnulaciones,
+                ingresosCheques
         );
-    }
-
-    // --- DATE FILTER BUILDERS ---
-
-    /**
-     * Builds the named parameter map for the given date granularity.
-     */
-    private MapSqlParameterSource buildDateParams(Integer year, Integer month, Integer day) {
-        MapSqlParameterSource params = new MapSqlParameterSource("year", year);
-        if (month != null) params.addValue("month", month);
-        if (day != null)   params.addValue("day", day);
-        return params;
-    }
-
-    /**
-     * Builds a SQL WHERE clause fragment for ventas/pagos date filtering.
-     * Uses a placeholder ":fechaField" that callers replace with the actual column alias.
-     */
-    private String buildDateFilter(Integer month, Integer day) {
-        StringBuilder sb = new StringBuilder(" AND EXTRACT(YEAR FROM :fechaField) = :year");
-        if (month != null) sb.append(" AND EXTRACT(MONTH FROM :fechaField) = :month");
-        if (day   != null) sb.append(" AND EXTRACT(DAY FROM :fechaField) = :day");
-        return sb.toString();
-    }
-
-    /**
-     * Builds a JOIN-style "AND col = ..." clause by replacing the placeholder with a real column reference.
-     * Used inside UNION ALL subqueries where the column name is fixed.
-     */
-    private String buildJoinDateFilter(String columnRef, String dateFilterTemplate) {
-        return dateFilterTemplate.replace(FECHA_FIELD, columnRef);
-    }
-
-    /**
-     * Builds the date filter for compras, which uses 'fecha' as the date column.
-     * Always prepends WHERE 1=1 since the source SQL has no WHERE clause.
-     */
-    private String buildCompraDateFilter(String dateFilter) {
-        return " WHERE 1=1" + dateFilter.replace(FECHA_FIELD, "fecha");
     }
 
     // --- SAFE NULL COERCION HELPERS ---

@@ -1,7 +1,9 @@
 import { useState, useEffect, useRef } from 'react';
 import api from '../services/api';
 import toast from 'react-hot-toast';
-import { formatCurrency } from '../utils/format';
+import { formatCurrency, getTodayArgentina, toDateKeyArgentina } from '../utils/format';
+import { isSupervisorRole, isRegisteredClientId, REEMBOLSO_EFECTIVO } from '../utils/uiGuards';
+import { logger } from '../utils/logger';
 import './PremiumModal.css';
 
 /**
@@ -29,7 +31,11 @@ export default function PartialReturnModal({ isOpen, sale, onClose, onSuccess })
     const [showFullReturnWarning, setShowFullReturnWarning] = useState(false);
 
     const isMounted = useRef(true);
+    const submittingRef = useRef(false);
     const modalRef = useRef(null);
+    const isSupervisor = isSupervisorRole();
+    const isPriorDaySale = toDateKeyArgentina(sale?.fecha) < getTodayArgentina();
+    const cashRefundLocked = !isSupervisor && isPriorDaySale;
 
     const fetchSaleDetails = () => {
         if (!sale?.id) return;
@@ -50,7 +56,7 @@ export default function PartialReturnModal({ isOpen, sale, onClose, onSuccess })
                 setQuantities(initQty);
             })
             .catch(err => {
-                console.error('Error loading sale details for return:', err);
+                logger.error('[PartialReturnModal::fetchSaleDetails]', err);
                 // global interceptor handles toast
                 if (isMounted.current) onClose();
             })
@@ -116,7 +122,7 @@ export default function PartialReturnModal({ isOpen, sale, onClose, onSuccess })
     const isFullReturn = totalReturnSelected > 0 && totalReturnSelected >= totalNetRemaining;
 
     const hasSelectedItems = selectedItems.length > 0;
-    const hasLinkedClient  = !!sale.clienteId;
+    const hasLinkedClient  = isRegisteredClientId(sale.clienteId);
 
     // If the sale has no linked client, SALDO is not allowed → force EFECTIVO
     const effectiveTipoReembolso = hasLinkedClient ? tipoReembolso : 'EFECTIVO';
@@ -130,9 +136,13 @@ export default function PartialReturnModal({ isOpen, sale, onClose, onSuccess })
     };
 
     const handleConfirmClick = () => {
-        if (submitting) return;
+        if (submittingRef.current || submitting) return;
         if (!hasSelectedItems) {
             toast.error('Seleccione al menos un producto a devolver.');
+            return;
+        }
+        if (effectiveTipoReembolso === REEMBOLSO_EFECTIVO && cashRefundLocked) {
+            toast.error('Solo un Administrador o Dueño puede emitir reembolsos de dinero por ventas de días anteriores.');
             return;
         }
         if (isFullReturn && !showFullReturnWarning) {
@@ -143,6 +153,8 @@ export default function PartialReturnModal({ isOpen, sale, onClose, onSuccess })
     };
 
     const submitReturn = async () => {
+        if (submittingRef.current || (effectiveTipoReembolso === REEMBOLSO_EFECTIVO && cashRefundLocked)) return;
+        submittingRef.current = true;
         try {
             if (isMounted.current) setSubmitting(true);
             const items = (selectedItems || []).map(d => ({
@@ -160,10 +172,11 @@ export default function PartialReturnModal({ isOpen, sale, onClose, onSuccess })
             if (onSuccess) onSuccess();
             if (isMounted.current) onClose();
         } catch (err) {
-            console.error('Error submitting return:', err);
+            logger.error('[PartialReturnModal::submitReturn]', err);
             // Vector 2: force refetch on failure
             fetchSaleDetails();
         } finally {
+            submittingRef.current = false;
             if (isMounted.current) {
                 setSubmitting(false);
                 setShowFullReturnWarning(false);
@@ -208,7 +221,7 @@ export default function PartialReturnModal({ isOpen, sale, onClose, onSuccess })
                         <button
                             className="pm-btn-danger"
                             onClick={submitReturn}
-                            disabled={submitting}
+                            disabled={submitting || (effectiveTipoReembolso === REEMBOLSO_EFECTIVO && cashRefundLocked)}
                             id="btn-confirm-full-return"
                         >
                             {submitting ? 'Procesando...' : 'Sí, Confirmar Devolución Total'}
@@ -331,14 +344,22 @@ export default function PartialReturnModal({ isOpen, sale, onClose, onSuccess })
                                     💳 Saldo a Favor (Recomendado)
                                 </button>
                                 <button
-                                    className={tipoReembolso === 'EFECTIVO' ? 'active-cash' : ''}
-                                    onClick={() => setTipoReembolso('EFECTIVO')}
+                                    className={tipoReembolso === REEMBOLSO_EFECTIVO ? 'active-cash' : ''}
+                                    onClick={() => setTipoReembolso(REEMBOLSO_EFECTIVO)}
+                                    disabled={cashRefundLocked}
+                                    title={cashRefundLocked ? 'Solo un Administrador o Dueño puede emitir reembolsos de dinero por ventas de días anteriores.' : undefined}
                                     id="btn-refund-efectivo"
                                 >
                                     💵 Efectivo / Directo
                                 </button>
                             </div>
                         </>
+                    )}
+                    {hasSelectedItems && !hasLinkedClient && cashRefundLocked && (
+                        <div className="pm-warning-banner" style={{ marginTop: '0.5rem' }}>
+                            <span className="pm-banner-icon">⚠️</span>
+                            <span>Venta sin cliente registrado de un día anterior: solo un Administrador o Dueño puede emitir reembolsos en efectivo.</span>
+                        </div>
                     )}
 
                     {/* Notes */}
@@ -369,7 +390,7 @@ export default function PartialReturnModal({ isOpen, sale, onClose, onSuccess })
                     <button
                         className="pm-btn-confirm"
                         onClick={handleConfirmClick}
-                        disabled={submitting || !hasSelectedItems || loading}
+                        disabled={submitting || !hasSelectedItems || loading || (effectiveTipoReembolso === REEMBOLSO_EFECTIVO && cashRefundLocked)}
                         id="btn-submit-return"
                     >
                         {submitting ? 'Procesando...' : `Confirmar Devolución${estimatedRefund > 0 ? ` (${formatCurrency(estimatedRefund)})` : ''}`}

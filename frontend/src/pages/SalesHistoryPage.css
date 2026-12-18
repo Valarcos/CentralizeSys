@@ -191,6 +191,15 @@
     color: #721c24;
 }
 
+.label-devuelta-total {
+    background-color: #dbeafe;
+    color: #1e40af;
+    padding: 0.4rem 0.6rem;
+    border-radius: 4px;
+    font-weight: bold;
+    font-size: 0.85rem;
+}
+
 
 /* =============================================================================
    4. ACTION BUTTONS
@@ -546,7 +555,8 @@
         min-height: 36px !important;
     }
 
-    .label-cancelada {
+    .label-cancelada,
+    .label-devuelta-total {
         font-size: 0.72rem !important;
         padding: 0.3rem 0.4rem !important;
         min-height: 36px !important;

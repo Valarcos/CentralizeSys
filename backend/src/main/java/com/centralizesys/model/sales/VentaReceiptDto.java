@@ -30,4 +30,9 @@ public class VentaReceiptDto {
     private Double totalVenta;
     private Double totalPagado;
     private Double saldoRestante;
+    /**
+     * Server-computed refundable liquid amount (cash/transfer/card/collected cheque) across pagos_venta and
+     * active pagos_deuda, excluding SALDO/DEVOLUCION/AJUSTE and net of saldoGenerado already credited to the wallet.
+     */
+    private Double totalLiquidPaid;
 }

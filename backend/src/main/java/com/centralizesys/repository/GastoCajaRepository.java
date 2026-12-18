@@ -1,6 +1,7 @@
 package com.centralizesys.repository;
 
 import com.centralizesys.model.gastos.GastoCaja;
+import com.centralizesys.util.Constants;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
@@ -8,7 +9,9 @@ import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Repository;
 
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.Month;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -17,6 +20,10 @@ import java.util.Optional;
 public class GastoCajaRepository {
 
     private final NamedParameterJdbcTemplate namedJdbcTemplate;
+
+    private static final String PARAM_START_DATETIME = "startDateTime";
+    private static final String PARAM_END_DATETIME = "endDateTime";
+    private static final String PARAM_FECHA_ANULACION = "fechaAnulacion";
 
     public GastoCajaRepository(NamedParameterJdbcTemplate namedJdbcTemplate) {
         this.namedJdbcTemplate = namedJdbcTemplate;
@@ -37,6 +44,7 @@ public class GastoCajaRepository {
         gasto.setCompraId(compraId != null ? compraId.longValue() : null);
         gasto.setAnulado(rs.getBoolean("anulado"));
         gasto.setRazonAnulacion(rs.getString("razon_anulacion"));
+        gasto.setFechaAnulacion(rs.getObject("fecha_anulacion", LocalDateTime.class));
 
         // Use left join to fetch the user's name if joined
         try {
@@ -70,16 +78,17 @@ public class GastoCajaRepository {
         return Objects.requireNonNull(keyHolder.getKey()).longValue();
     }
 
-    public void anular(Long id, String razonAnulacion) {
+    public int anular(Long id, String razonAnulacion) {
         String sql = """
                 UPDATE gastos_caja
-                SET anulado = true, razon_anulacion = :razonAnulacion
-                WHERE id = :id
+                SET anulado = true, razon_anulacion = :razonAnulacion, fecha_anulacion = :fechaAnulacion
+                WHERE id = :id AND (anulado = false OR anulado IS NULL)
                 """;
         MapSqlParameterSource params = new MapSqlParameterSource()
                 .addValue("id", id)
-                .addValue("razonAnulacion", razonAnulacion);
-        namedJdbcTemplate.update(sql, params);
+                .addValue("razonAnulacion", razonAnulacion)
+                .addValue(PARAM_FECHA_ANULACION, Constants.nowArt());
+        return namedJdbcTemplate.update(sql, params);
     }
 
     /**
@@ -102,7 +111,7 @@ public class GastoCajaRepository {
                 FROM gastos_caja g
                 LEFT JOIN usuarios u ON g.registrado_por_usuario_id = u.id
                 WHERE 1=1
-                """ + buildFechaFilter(year, month, day) + """
+                """ + buildFechaFilter(year) + """
                  ORDER BY g.fecha_gasto DESC
                 LIMIT :limit OFFSET :offset
                 """;
@@ -117,32 +126,45 @@ public class GastoCajaRepository {
     public Long countAll(Integer year, Integer month, Integer day) {
         MapSqlParameterSource params = buildDateParams(year, month, day);
         String sql = "SELECT COUNT(*) FROM gastos_caja g WHERE 1=1"
-                + buildFechaFilter(year, month, day);
+                + buildFechaFilter(year);
         Long count = namedJdbcTemplate.queryForObject(sql, params, Long.class);
         return count != null ? count : 0L;
     }
 
     /**
-     * Builds a date filter fragment for the `fecha_gasto` column.
-     * Uses `:year`, `:month`, `:day` named params (present in params source when non-null).
+     * Builds a SARGable half-open date filter fragment for the `fecha_gasto` column.
+     * Uses `:startDateTime` / `:endDateTime` named params (present in params source when year is non-null).
      */
-    private String buildFechaFilter(Integer year, Integer month, Integer day) {
-        StringBuilder sb = new StringBuilder();
-        if (year  != null) sb.append(" AND EXTRACT(YEAR  FROM g.fecha_gasto) = :year");
-        if (month != null) sb.append(" AND EXTRACT(MONTH FROM g.fecha_gasto) = :month");
-        if (day   != null) sb.append(" AND EXTRACT(DAY   FROM g.fecha_gasto) = :day");
-        return sb.toString();
+    private String buildFechaFilter(Integer year) {
+        if (year == null) {
+            return "";
+        }
+        return " AND g.fecha_gasto >= :" + PARAM_START_DATETIME + " AND g.fecha_gasto < :" + PARAM_END_DATETIME;
     }
 
     /**
-     * Builds the named parameter source for the date filter.
+     * Builds the named parameter source for the SARGable half-open [start, end) date filter.
      */
     private MapSqlParameterSource buildDateParams(Integer year, Integer month, Integer day) {
         MapSqlParameterSource params = new MapSqlParameterSource();
-        if (year  != null) params.addValue("year",  year);
-        if (month != null) params.addValue("month", month);
-        if (day   != null) params.addValue("day",   day);
-        return params;
+        if (year == null) {
+            return params;
+        }
+        LocalDate startDate;
+        LocalDate endDate;
+        if (day != null && month != null) {
+            startDate = LocalDate.of(year, month, day);
+            endDate = startDate.plusDays(1);
+        } else if (month != null) {
+            startDate = LocalDate.of(year, month, 1);
+            endDate = startDate.plusMonths(1);
+        } else {
+            startDate = LocalDate.of(year, Month.JANUARY, 1);
+            endDate = startDate.plusYears(1);
+        }
+        return params
+                .addValue(PARAM_START_DATETIME, startDate.atStartOfDay())
+                .addValue(PARAM_END_DATETIME, endDate.atStartOfDay());
     }
 
     public Optional<GastoCaja> findById(Long id) {

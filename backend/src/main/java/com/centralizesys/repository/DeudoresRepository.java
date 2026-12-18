@@ -3,6 +3,7 @@ package com.centralizesys.repository;
 import com.centralizesys.model.debt.DeudaResponse;
 import com.centralizesys.model.debt.PagoDeuda;
 import com.centralizesys.model.enums.DebtStatus;
+import com.centralizesys.util.Constants;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
@@ -22,6 +23,9 @@ public class DeudoresRepository {
     private static final String OBSERVACIONES = "observaciones";
     private static final String DEUDA_ID = "deudaId";
     private static final String NUEVO_ESTADO = "nuevoEstado";
+    private static final String PARAM_FECHA_PAGO = "fechaPago";
+    private static final String PARAM_FECHA_ANULACION = "fechaAnulacion";
+    private static final String PARAM_ES_CHEQUE = "esCheque";
 
     public DeudoresRepository(JdbcTemplate jdbcTemplate) {
         this.jdbcTemplate = jdbcTemplate;
@@ -51,7 +55,7 @@ public class DeudoresRepository {
                 .addValue("clienteNombre", clienteNombre)
                 .addValue("clienteId", clienteId)
                 .addValue("montoDeuda", montoDeuda)
-                .addValue("fechaDeuda", LocalDateTime.now(java.time.ZoneId.of("America/Argentina/Buenos_Aires")))
+                .addValue("fechaDeuda", Constants.nowArt())
                 .addValue("estado", DebtStatus.PENDIENTE.name());
         namedJdbcTemplate.update(sql, params);
     }
@@ -125,6 +129,14 @@ public class DeudoresRepository {
         namedJdbcTemplate.update(sql, params);
     }
 
+    public void anularDeudaWithTimestamp(Long id, LocalDateTime fechaAnulacion) {
+        String sql = "UPDATE deudores SET estado = :nuevoEstado, fecha_anulacion = :fechaAnulacion WHERE id = :id";
+        namedJdbcTemplate.update(sql, new MapSqlParameterSource()
+                .addValue("id", id)
+                .addValue(NUEVO_ESTADO, Constants.ESTADO_ANULADA)
+                .addValue(PARAM_FECHA_ANULACION, fechaAnulacion));
+    }
+
     /**
      * ARCHITECTURAL NOTE: Atomic Ledger Transition
      * --------------------------------------------
@@ -154,13 +166,14 @@ public class DeudoresRepository {
                             WHEN (monto_deuda - :appliedAmount) > (:montoOriginal - 0.001) THEN 'PENDIENTE'
                             ELSE 'PARCIAL'
                          END,
-                fecha_pago = CURRENT_TIMESTAMP
+                fecha_pago = :fechaPago
             WHERE id = :id AND monto_deuda > (:appliedAmount - 0.001)
         """;
         MapSqlParameterSource params = new MapSqlParameterSource()
                 .addValue("id", id)
                 .addValue("appliedAmount", appliedAmount)
-                .addValue("montoOriginal", montoOriginal);
+                .addValue("montoOriginal", montoOriginal)
+                .addValue(PARAM_FECHA_PAGO, Constants.nowArt());
         return namedJdbcTemplate.update(sql, params);
     }
 
@@ -186,7 +199,7 @@ public class DeudoresRepository {
                             WHEN (monto_deuda + :addedAmount) > (:montoOriginal - 0.001) THEN 'PENDIENTE'
                             ELSE 'PARCIAL'
                          END
-            WHERE id = :id
+            WHERE id = :id AND estado != 'ANULADA'
         """;
         MapSqlParameterSource params = new MapSqlParameterSource()
                 .addValue("id", id)
@@ -226,7 +239,7 @@ public class DeudoresRepository {
                 """;
 
         return namedJdbcTemplate.query(sql,
-                new MapSqlParameterSource("thresholdDate", LocalDateTime.now(java.time.ZoneId.of("America/Argentina/Buenos_Aires")).minusDays(days)),
+                new MapSqlParameterSource("thresholdDate", Constants.nowArt().minusDays(days)),
                 rowMapper);
     }
 
@@ -253,7 +266,8 @@ public class DeudoresRepository {
                         rs.getLong("usuario_id"),
                         rs.getBoolean("anulado"),
                         rs.getString("metodo_pago_nombre"),
-                        rs.getString("usuario_nombre")));
+                        rs.getString("usuario_nombre"),
+                        rs.getBoolean("es_cheque")));
     }
 
     public Optional<PagoDeuda> findPagoById(Long pagoId) {
@@ -277,26 +291,29 @@ public class DeudoresRepository {
                         rs.getLong("usuario_id"),
                         rs.getBoolean("anulado"),
                         rs.getString("metodo_pago_nombre"),
-                        rs.getString("usuario_nombre")));
+                        rs.getString("usuario_nombre"),
+                        rs.getBoolean("es_cheque")));
         return list.stream().findFirst();
     }
 
     public int updatePagoAnulado(Long pagoId) {
-        String sql = "UPDATE pagos_deuda SET anulado = true WHERE id = :pagoId AND (anulado = false OR anulado IS NULL)";
-        return namedJdbcTemplate.update(sql, new MapSqlParameterSource("pagoId", pagoId));
+        String sql = "UPDATE pagos_deuda SET anulado = true, fecha_anulacion = :fechaAnulacion WHERE id = :pagoId AND (anulado = false OR anulado IS NULL)";
+        return namedJdbcTemplate.update(sql, new MapSqlParameterSource()
+                .addValue("pagoId", pagoId)
+                .addValue(PARAM_FECHA_ANULACION, Constants.nowArt()));
     }
 
     public void insertarPagoDeuda(Long deudaId, Long metodoPagoId, Double monto, String observaciones, Long usuarioId) {
         String sql = """
                     INSERT INTO pagos_deuda (deuda_id, metodo_pago_id, monto, fecha_pago, observaciones, usuario_id)
-                    VALUES (:deudaId, :metodoPagoId, :monto, CURRENT_TIMESTAMP, :observaciones, :usuarioId)
+                    VALUES (:deudaId, :metodoPagoId, :monto, :fechaPago, :observaciones, :usuarioId)
                 """;
 
         MapSqlParameterSource params = new MapSqlParameterSource()
                 .addValue(DEUDA_ID, deudaId)
                 .addValue("metodoPagoId", metodoPagoId)
                 .addValue(MONTO, monto)
-                // fecha_pago handled by sql
+                .addValue(PARAM_FECHA_PAGO, Constants.nowArt())
                 .addValue(OBSERVACIONES, observaciones)
                 .addValue("usuarioId", usuarioId);
 
@@ -304,17 +321,23 @@ public class DeudoresRepository {
     }
 
     public Long insertarPagoDeudaReturningId(Long deudaId, Long metodoPagoId, Double monto, String observaciones, Long usuarioId) {
+        return insertarPagoDeudaReturningId(deudaId, metodoPagoId, monto, observaciones, usuarioId, Boolean.FALSE);
+    }
+
+    public Long insertarPagoDeudaReturningId(Long deudaId, Long metodoPagoId, Double monto, String observaciones, Long usuarioId, Boolean esCheque) {
         String sql = """
-                    INSERT INTO pagos_deuda (deuda_id, metodo_pago_id, monto, fecha_pago, observaciones, usuario_id)
-                    VALUES (:deudaId, :metodoPagoId, :monto, CURRENT_TIMESTAMP, :observaciones, :usuarioId)
+                    INSERT INTO pagos_deuda (deuda_id, metodo_pago_id, monto, fecha_pago, observaciones, usuario_id, es_cheque)
+                    VALUES (:deudaId, :metodoPagoId, :monto, :fechaPago, :observaciones, :usuarioId, :esCheque)
                 """;
 
         MapSqlParameterSource params = new MapSqlParameterSource()
                 .addValue(DEUDA_ID, deudaId)
                 .addValue("metodoPagoId", metodoPagoId)
                 .addValue(MONTO, monto)
+                .addValue(PARAM_FECHA_PAGO, Constants.nowArt())
                 .addValue(OBSERVACIONES, observaciones)
-                .addValue("usuarioId", usuarioId);
+                .addValue("usuarioId", usuarioId)
+                .addValue(PARAM_ES_CHEQUE, Boolean.TRUE.equals(esCheque));
 
         org.springframework.jdbc.support.KeyHolder keyHolder = new org.springframework.jdbc.support.GeneratedKeyHolder();
         namedJdbcTemplate.update(sql, params, keyHolder, new String[]{"id"});

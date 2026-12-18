@@ -26,4 +26,5 @@ public class GastoCaja {
     private String categoria;
     private Boolean anulado;
     private String razonAnulacion;
+    private LocalDateTime fechaAnulacion;
 }

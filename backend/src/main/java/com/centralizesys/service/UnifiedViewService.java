@@ -27,6 +27,7 @@ public class UnifiedViewService {
                 d.id as id_referencia,
                 d.venta_id,
                 d.cliente_nombre,
+                d.cliente_id,
                 v.fecha as fecha_creacion,
                 v.total_venta as monto_total,
                 (SELECT COALESCE(SUM(costo_snapshot * cantidad), 0) FROM detalles_venta WHERE venta_id = v.id AND (anulado = false OR anulado IS NULL)) as costo_total,
@@ -36,7 +37,8 @@ public class UnifiedViewService {
                 v.tipo_venta,
                 (SELECT COALESCE(SUM(cantidad), 0) FROM detalles_venta WHERE venta_id = v.id AND (anulado = false OR anulado IS NULL)) as cantidad_productos,
                 NULL as fecha_cobro,
-                FALSE as has_cheque
+                FALSE as has_cheque,
+                0.0 as liquid_pagado
             FROM deudores d
             JOIN ventas v ON d.venta_id = v.id
             WHERE d.estado IN ('PENDIENTE', 'PARCIAL')
@@ -51,6 +53,7 @@ public class UnifiedViewService {
                 v.id as id_referencia,
                 v.id as venta_id,
                 v.cliente_nombre,
+                v.cliente_id,
                 v.fecha as fecha_creacion,
                 v.total_venta as monto_total,
                 (SELECT COALESCE(SUM(costo_snapshot * cantidad), 0) FROM detalles_venta WHERE venta_id = v.id AND (anulado = false OR anulado IS NULL)) as costo_total,
@@ -60,12 +63,13 @@ public class UnifiedViewService {
                 v.tipo_venta,
                 (SELECT COALESCE(SUM(cantidad), 0) FROM detalles_venta WHERE venta_id = v.id AND (anulado = false OR anulado IS NULL)) as cantidad_productos,
                 (SELECT MIN(fecha_cobro) FROM alertas_cheques WHERE venta_id = v.id AND estado = 'PENDIENTE') as fecha_cobro,
-                FALSE as has_cheque
+                FALSE as has_cheque,
+                0.0 as liquid_pagado
             FROM alertas_cheques ac
             JOIN ventas v ON ac.venta_id = v.id
             WHERE ac.estado = 'PENDIENTE' AND v.estado != 'PENDIENTE'
               AND (:isEmpleado = false OR v.usuario_id = :userId)
-            GROUP BY v.id, v.cliente_nombre, v.fecha, v.total_venta, v.tipo_venta
+            GROUP BY v.id, v.cliente_nombre, v.cliente_id, v.fecha, v.total_venta, v.tipo_venta
         
             UNION ALL
         
@@ -74,6 +78,7 @@ public class UnifiedViewService {
                 p.id as id_referencia,
                 NULL as venta_id,
                 p.cliente_nombre,
+                p.cliente_id,
                 p.fecha as fecha_creacion,
                 p.total_venta as monto_total,
                 (SELECT COALESCE(SUM(costo_snapshot * cantidad), 0) FROM detalles_venta WHERE venta_id = p.id AND (anulado = false OR anulado IS NULL)) as costo_total,
@@ -90,7 +95,8 @@ public class UnifiedViewService {
                 (SELECT MIN(fecha_cobro) FROM alertas_cheques WHERE venta_id = p.id AND estado = 'PENDIENTE') as fecha_cobro,
                 -- [Epic 2 / Architectural Resolution D] has_cheque flag drives the frontend "Masquerade" logic.
                 -- When true: row appears as a teal Cheque badge in the Cheques tab, hidden from the Seña tab.
-                CASE WHEN EXISTS (SELECT 1 FROM alertas_cheques WHERE venta_id = p.id AND estado = 'PENDIENTE') THEN TRUE ELSE FALSE END as has_cheque
+                CASE WHEN EXISTS (SELECT 1 FROM alertas_cheques WHERE venta_id = p.id AND estado = 'PENDIENTE') THEN TRUE ELSE FALSE END as has_cheque,
+                COALESCE((SELECT SUM(pv.monto) FROM pagos_venta pv JOIN metodos_pago mp ON pv.metodo_pago_id = mp.id WHERE pv.venta_id = p.id AND (pv.anulado = false OR pv.anulado IS NULL) AND mp.acronimo NOT IN ('SALDO', 'DEVOLUCION', 'AJUSTE')), 0.0) as liquid_pagado
             FROM ventas p
             WHERE p.estado = 'PENDIENTE'
         

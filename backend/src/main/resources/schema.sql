@@ -17,9 +17,9 @@ CREATE TABLE IF NOT EXISTS productos (
                                          id SERIAL PRIMARY KEY,
                                          descripcion TEXT NOT NULL,
                                          codigo TEXT NOT NULL,
-                                         precio_costo REAL NOT NULL,
-                                         precio_mayorista REAL,
-                                         precio_minorista REAL NOT NULL,
+                                         precio_costo NUMERIC(12,2) NOT NULL,
+                                         precio_mayorista NUMERIC(12,2),
+                                         precio_minorista NUMERIC(12,2) NOT NULL,
                                          cantidad_stock INTEGER DEFAULT 0,
                                          tiendanube_id TEXT,
                                          activo BOOLEAN NOT NULL DEFAULT TRUE,
@@ -91,7 +91,7 @@ CREATE TABLE IF NOT EXISTS compras (
                                        fecha TIMESTAMP NOT NULL,
                                        proveedor TEXT,
                                        nro_comprobante TEXT,
-                                       total_compra REAL NOT NULL,
+                                       total_compra NUMERIC(12,2) NOT NULL,
                                        usuario_id INTEGER,
                                        FOREIGN KEY (usuario_id) REFERENCES usuarios(id)
 );;
@@ -102,8 +102,8 @@ CREATE TABLE IF NOT EXISTS detalles_compra (
                                                compra_id INTEGER NOT NULL,
                                                producto_id INTEGER NOT NULL,
                                                cantidad INTEGER NOT NULL,
-                                               costo_unitario REAL NOT NULL,
-                                               subtotal REAL NOT NULL,
+                                               costo_unitario NUMERIC(12,2) NOT NULL,
+                                               subtotal NUMERIC(12,2) NOT NULL,
                                                FOREIGN KEY (compra_id) REFERENCES compras(id),
                                                FOREIGN KEY (producto_id) REFERENCES productos(id)
 );;
@@ -114,13 +114,15 @@ CREATE TABLE IF NOT EXISTS ventas (
                                       fecha TIMESTAMP NOT NULL,
                                       fecha_creacion TIMESTAMP,
                                       cliente_nombre TEXT,
-                                      total_venta REAL NOT NULL,
-                                      descuento_global REAL DEFAULT 0,
-                                      recargo_global REAL DEFAULT 0,
-                                      saldo_generado REAL NOT NULL DEFAULT 0,
+                                      total_venta NUMERIC(12,2) NOT NULL,
+                                      descuento_global NUMERIC(12,2) DEFAULT 0,
+                                      recargo_global NUMERIC(12,2) DEFAULT 0,
+                                      saldo_generado NUMERIC(12,2) NOT NULL DEFAULT 0,
                                       tipo_venta TEXT,
-                                      estado TEXT DEFAULT 'ACTIVA' CHECK(estado IN ('ACTIVA', 'ANULADA', 'PENDIENTE', 'CANCELADA_PENDIENTE', 'DEVUELTA_PARCIAL')),
+                                      estado TEXT DEFAULT 'ACTIVA' CHECK(estado IN ('ACTIVA', 'ANULADA', 'PENDIENTE', 'CANCELADA_PENDIENTE', 'DEVUELTA_PARCIAL', 'DEVUELTA_TOTAL')),
                                       version INTEGER DEFAULT 0,
+                                      fecha_anulacion TIMESTAMP NULL,
+                                      tipo_reembolso_anulacion TEXT NULL CHECK (tipo_reembolso_anulacion IS NULL OR tipo_reembolso_anulacion IN ('EFECTIVO', 'SALDO', 'SOLO_ANULACION')),
                                       usuario_id INTEGER,
                                       FOREIGN KEY (usuario_id) REFERENCES usuarios(id)
 );;
@@ -132,12 +134,12 @@ CREATE TABLE IF NOT EXISTS detalles_venta (
                                               producto_id INTEGER,
                                               descripcion_snapshot TEXT NOT NULL,
                                               codigo_snapshot TEXT NOT NULL,
-                                              costo_snapshot REAL,
+                                              costo_snapshot NUMERIC(12,2),
                                               cantidad INTEGER NOT NULL,
-                                              precio_lista REAL NOT NULL,
-                                              descuento_valor REAL DEFAULT 0,
-                                              precio_unitario REAL NOT NULL,
-                                              subtotal REAL NOT NULL,
+                                              precio_lista NUMERIC(12,2) NOT NULL,
+                                              descuento_valor NUMERIC(12,2) DEFAULT 0,
+                                              precio_unitario NUMERIC(12,2) NOT NULL,
+                                              subtotal NUMERIC(12,2) NOT NULL,
                                               anulado BOOLEAN NOT NULL DEFAULT FALSE,
                                               FOREIGN KEY (venta_id) REFERENCES ventas(id),
                                               FOREIGN KEY (producto_id) REFERENCES productos(id)
@@ -148,9 +150,12 @@ CREATE TABLE IF NOT EXISTS pagos_venta (
                                            id SERIAL PRIMARY KEY,
                                            venta_id INTEGER NOT NULL,
                                            metodo_pago_id INTEGER NOT NULL,
-                                           monto REAL NOT NULL,
+                                           monto NUMERIC(12,2) NOT NULL,
                                            fecha_pago TIMESTAMP,
                                            anulado BOOLEAN NOT NULL DEFAULT FALSE,
+                                           es_sena BOOLEAN NOT NULL DEFAULT FALSE,
+                                           es_cheque BOOLEAN NOT NULL DEFAULT FALSE,
+                                           fecha_anulacion TIMESTAMP NULL,
                                            usuario_id INTEGER,
                                            FOREIGN KEY (venta_id) REFERENCES ventas(id),
                                            FOREIGN KEY (metodo_pago_id) REFERENCES metodos_pago(id),
@@ -162,9 +167,10 @@ CREATE TABLE IF NOT EXISTS deudores (
                                         id SERIAL PRIMARY KEY,
                                         venta_id INTEGER NOT NULL,
                                         cliente_nombre TEXT NOT NULL,
-                                        monto_deuda REAL NOT NULL,
+                                        monto_deuda NUMERIC(12,2) NOT NULL,
                                         fecha_deuda TIMESTAMP NOT NULL,
                                         fecha_pago TIMESTAMP,
+                                        fecha_anulacion TIMESTAMP NULL,
                                         estado TEXT CHECK(estado IN ('PENDIENTE', 'PARCIAL', 'PAGADO', 'ANULADA')) DEFAULT 'PENDIENTE',
                                         FOREIGN KEY (venta_id) REFERENCES ventas(id)
 );;
@@ -174,9 +180,11 @@ CREATE TABLE IF NOT EXISTS pagos_deuda (
                                            id SERIAL PRIMARY KEY,
                                            deuda_id INTEGER NOT NULL,
                                            metodo_pago_id INTEGER NOT NULL,
-                                           monto REAL NOT NULL,
+                                           monto NUMERIC(12,2) NOT NULL,
                                            fecha_pago TIMESTAMP NOT NULL,
                                            anulado BOOLEAN NOT NULL DEFAULT FALSE,
+                                           fecha_anulacion TIMESTAMP NULL,
+                                           es_cheque BOOLEAN NOT NULL DEFAULT FALSE,
                                            observaciones TEXT,
                                            usuario_id INTEGER,
                                            FOREIGN KEY (deuda_id) REFERENCES deudores(id),
@@ -308,7 +316,9 @@ CREATE OR REPLACE FUNCTION fn_set_fecha_pago_deudores()
 BEGIN
     IF OLD.estado IS DISTINCT FROM NEW.estado THEN
         IF NEW.estado IN ('PARCIAL', 'PAGADO') THEN
-            NEW.fecha_pago = CURRENT_TIMESTAMP;
+            IF NEW.fecha_pago IS NOT DISTINCT FROM OLD.fecha_pago THEN
+                NEW.fecha_pago = CURRENT_TIMESTAMP AT TIME ZONE 'America/Argentina/Buenos_Aires';
+            END IF;
         END IF;
     END IF;
     RETURN NEW;
@@ -352,7 +362,7 @@ EXECUTE FUNCTION fn_audit_no_mutation();;
 CREATE OR REPLACE FUNCTION fn_update_producto_timestamp()
     RETURNS TRIGGER AS $$
 BEGIN
-    NEW.fecha_actualizacion = CURRENT_TIMESTAMP;
+    NEW.fecha_actualizacion = CURRENT_TIMESTAMP AT TIME ZONE 'America/Argentina/Buenos_Aires';
     RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;;
@@ -370,7 +380,7 @@ EXECUTE FUNCTION fn_update_producto_timestamp();;
 
 -- 1. Agregar columnas faltantes a ventas existentes
 ALTER TABLE ventas ADD COLUMN IF NOT EXISTS tipo_venta TEXT;;
-ALTER TABLE ventas ADD COLUMN IF NOT EXISTS estado TEXT DEFAULT 'ACTIVA' CHECK(estado IN ('ACTIVA', 'ANULADA', 'PENDIENTE', 'CANCELADA_PENDIENTE'));;
+ALTER TABLE ventas ADD COLUMN IF NOT EXISTS estado TEXT DEFAULT 'ACTIVA' CHECK(estado IN ('ACTIVA', 'ANULADA', 'PENDIENTE', 'CANCELADA_PENDIENTE', 'DEVUELTA_PARCIAL', 'DEVUELTA_TOTAL'));;
 ALTER TABLE ventas ADD COLUMN IF NOT EXISTS usuario_id INTEGER;;
 
 -- 2. Agregar columnas faltantes a pagos_deuda existentes
@@ -414,7 +424,7 @@ UPDATE pagos_venta SET fecha_pago = (SELECT fecha FROM ventas WHERE ventas.id = 
 -- 19. Gastos Varios
 CREATE TABLE IF NOT EXISTS gastos_caja (
                                            id SERIAL PRIMARY KEY,
-                                           monto REAL NOT NULL,
+                                           monto NUMERIC(12,2) NOT NULL,
                                            motivo TEXT NOT NULL,
                                            fecha_gasto TIMESTAMP NOT NULL,
                                            fecha_registro TIMESTAMP NOT NULL,
@@ -423,6 +433,7 @@ CREATE TABLE IF NOT EXISTS gastos_caja (
                                            categoria TEXT,
                                            anulado BOOLEAN NOT NULL DEFAULT FALSE,
                                            razon_anulacion TEXT,
+                                           fecha_anulacion TIMESTAMP NULL,
                                            FOREIGN KEY (registrado_por_usuario_id) REFERENCES usuarios(id)
 );;
 
@@ -430,7 +441,7 @@ CREATE TABLE IF NOT EXISTS gastos_caja (
 CREATE TABLE IF NOT EXISTS alertas_cheques (
                                                id SERIAL PRIMARY KEY,
                                                venta_id INTEGER NOT NULL,
-                                               monto REAL NOT NULL,
+                                               monto NUMERIC(12,2) NOT NULL,
                                                fecha_cobro DATE NOT NULL,
                                                estado TEXT DEFAULT 'PENDIENTE' CHECK(estado IN ('PENDIENTE', 'COBRADO', 'ANULADA')),
                                                pago_venta_id INTEGER,
@@ -469,7 +480,7 @@ WHERE acronimo = 'TBF';;
 CREATE OR REPLACE FUNCTION fn_update_cliente_timestamp()
     RETURNS TRIGGER AS $$
 BEGIN
-    NEW.fecha_actualizacion = CURRENT_TIMESTAMP;
+    NEW.fecha_actualizacion = CURRENT_TIMESTAMP AT TIME ZONE 'America/Argentina/Buenos_Aires';
     RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;;
@@ -479,7 +490,7 @@ CREATE TABLE IF NOT EXISTS clientes (
                                         nombre              TEXT NOT NULL,
                                         telefono            TEXT,
                                         dni                 TEXT,
-                                        saldo_a_favor       REAL NOT NULL DEFAULT 0,
+                                        saldo_a_favor       NUMERIC(12,2) NOT NULL DEFAULT 0,
                                         activo              BOOLEAN NOT NULL DEFAULT TRUE,
                                         fecha_creacion      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                                         fecha_actualizacion TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -521,6 +532,10 @@ INSERT INTO metodos_pago (acronimo, descripcion, activo)
 VALUES ('SALDO', 'Saldo a Favor', TRUE)
 ON CONFLICT (acronimo) DO NOTHING;;
 
+INSERT INTO metodos_pago (acronimo, descripcion, activo)
+VALUES ('DEVOLUCION', 'Devolución de Mercadería (Uso Interno)', FALSE)
+ON CONFLICT (acronimo) DO NOTHING;;
+
 -- ==========================================
 -- MIRROR OF V6 (Part C): Devoluciones Venta (Return Ledger)
 -- ==========================================
@@ -528,7 +543,7 @@ ON CONFLICT (acronimo) DO NOTHING;;
 CREATE OR REPLACE FUNCTION fn_update_devolucion_timestamp()
     RETURNS TRIGGER AS $$
 BEGIN
-    NEW.fecha_actualizacion = CURRENT_TIMESTAMP;
+    NEW.fecha_actualizacion = CURRENT_TIMESTAMP AT TIME ZONE 'America/Argentina/Buenos_Aires';
     RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;;
@@ -538,12 +553,12 @@ CREATE TABLE IF NOT EXISTS devoluciones_venta (
                                                   venta_id            INTEGER NOT NULL,
                                                   detalle_venta_id    INTEGER NOT NULL,
                                                   cantidad_devuelta   INTEGER NOT NULL CHECK (cantidad_devuelta > 0),
-                                                  monto_reembolsado   REAL NOT NULL CHECK (monto_reembolsado >= 0),
+                                                  monto_reembolsado   NUMERIC(12,2) NOT NULL CHECK (monto_reembolsado >= 0),
                                                   tipo_reembolso      TEXT NOT NULL CHECK (tipo_reembolso IN ('SALDO', 'EFECTIVO')),
                                                   observaciones       TEXT,
-                                                  fecha_devolucion    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                                                  fecha_creacion      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                                                  fecha_actualizacion TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                                                  fecha_devolucion    TIMESTAMP NOT NULL DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'America/Argentina/Buenos_Aires'),
+                                                  fecha_creacion      TIMESTAMP NOT NULL DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'America/Argentina/Buenos_Aires'),
+                                                  fecha_actualizacion TIMESTAMP NOT NULL DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'America/Argentina/Buenos_Aires'),
                                                   creado_por          INTEGER NOT NULL DEFAULT 0,
                                                   actualizado_por     INTEGER NOT NULL DEFAULT 0,
                                                   CONSTRAINT fk_devoluciones_venta           FOREIGN KEY (venta_id)          REFERENCES ventas(id),
@@ -570,7 +585,7 @@ CREATE TABLE IF NOT EXISTS pagos_compra (
                                             id BIGSERIAL PRIMARY KEY,
                                             compra_id BIGINT NOT NULL,
                                             metodo_pago_id BIGINT NOT NULL,
-                                            monto DOUBLE PRECISION NOT NULL,
+                                            monto NUMERIC(12,2) NOT NULL,
                                             fecha_pago TIMESTAMP NOT NULL,
                                             FOREIGN KEY (compra_id) REFERENCES compras(id) ON DELETE CASCADE,
                                             FOREIGN KEY (metodo_pago_id) REFERENCES metodos_pago(id) ON DELETE RESTRICT
@@ -603,3 +618,26 @@ CREATE TABLE IF NOT EXISTS api_keys (
 
 CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash) WHERE activo = true;;
 CREATE INDEX IF NOT EXISTS idx_productos_catalogo_active ON productos (codigo, cantidad_stock) WHERE activo = true;;
+
+
+-- =========================================================================================
+-- MIRROR OF V12: Reportes Precision, ART Timezones, Immutable Contra-Entry Ledger (Indexes)
+-- =========================================================================================
+
+CREATE INDEX IF NOT EXISTS idx_alertas_cheques_venta_id ON alertas_cheques(venta_id);;
+CREATE INDEX IF NOT EXISTS idx_alertas_cheques_estado ON alertas_cheques(estado);;
+CREATE INDEX IF NOT EXISTS idx_deudores_venta_id ON deudores(venta_id);;
+CREATE INDEX IF NOT EXISTS idx_pagos_deuda_deuda_id ON pagos_deuda(deuda_id);;
+CREATE INDEX IF NOT EXISTS idx_pagos_venta_venta_id ON pagos_venta(venta_id);;
+
+CREATE INDEX IF NOT EXISTS idx_ventas_fecha_anulacion ON ventas(fecha_anulacion) WHERE fecha_anulacion IS NOT NULL;;
+CREATE INDEX IF NOT EXISTS idx_pagos_venta_fecha_pago ON pagos_venta(fecha_pago);;
+CREATE INDEX IF NOT EXISTS idx_pagos_venta_fecha_anulacion ON pagos_venta(fecha_anulacion) WHERE fecha_anulacion IS NOT NULL;;
+CREATE INDEX IF NOT EXISTS idx_pagos_deuda_fecha_pago ON pagos_deuda(fecha_pago);;
+CREATE INDEX IF NOT EXISTS idx_pagos_deuda_fecha_anulacion ON pagos_deuda(fecha_anulacion) WHERE fecha_anulacion IS NOT NULL;;
+CREATE INDEX IF NOT EXISTS idx_gastos_caja_fecha_gasto ON gastos_caja(fecha_gasto);;
+CREATE INDEX IF NOT EXISTS idx_gastos_caja_fecha_anulacion ON gastos_caja(fecha_anulacion) WHERE fecha_anulacion IS NOT NULL;;
+CREATE INDEX IF NOT EXISTS idx_devoluciones_fecha ON devoluciones_venta(fecha_devolucion);;
+
+ALTER TABLE pagos_venta ADD COLUMN IF NOT EXISTS es_cheque BOOLEAN NOT NULL DEFAULT FALSE;;
+ALTER TABLE pagos_deuda ADD COLUMN IF NOT EXISTS es_cheque BOOLEAN NOT NULL DEFAULT FALSE;;

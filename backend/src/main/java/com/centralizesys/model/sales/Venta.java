@@ -44,6 +44,9 @@ public class Venta {
     private Double costoTotal = 0.0; // Dynamically calculated
     private Long cantidadProductos; // Dynamically calculated
     private Integer version; // Optimistic locking version
+    @JsonFormat(pattern = "yyyy-MM-dd HH:mm:ss")
+    private LocalDateTime fechaAnulacion;
+    private String tipoReembolsoAnulacion;
 
     public void setCostoTotal(Double costoTotal) {
         this.costoTotal = (costoTotal != null) ? costoTotal : 0.0;

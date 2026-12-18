@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import api from '../services/api';
-import { formatCurrency } from '../utils/format';
+import { formatCurrency, formatDate, getTodayArgentina, toDateKeyArgentina } from '../utils/format';
+import { isSupervisorRole } from '../utils/uiGuards';
+import { logger } from '../utils/logger';
 import toast from 'react-hot-toast';
 import ImportAssistantModal from './ImportAssistantModal';
 import './GastosVariosSection.css';
@@ -20,15 +22,10 @@ const getLocalDatetimeLocal = () => {
     return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}`;
 };
 
-const formatDisplayDate = (isoString) => {
-    return new Date(isoString).toLocaleString('es-AR', {
-        timeZone: 'America/Argentina/Buenos_Aires',
-        day: '2-digit', month: '2-digit', year: 'numeric',
-        hour: '2-digit', minute: '2-digit', hour12: false
-    });
-};
+const formatDisplayDate = (isoString) => formatDate(isoString);
 
 export default function GastosVariosSection({ onGastosChanged, filterParams = DEFAULT_FILTER_PARAMS }) {
+    const isSupervisor = isSupervisorRole();
     const [gastos, setGastos] = useState([]);
     const [loading, setLoading] = useState(true);
 
@@ -108,7 +105,7 @@ export default function GastosVariosSection({ onGastosChanged, filterParams = DE
                 setTotalElements(0);
             }
         } catch (error) {
-            console.error("Error loading gastos:", error);
+            logger.error("[GastosVariosSection::loadGastos]", error);
             // Error handled by global api interceptor
         } finally {
             if (isMounted.current) setLoading(false);
@@ -154,7 +151,7 @@ export default function GastosVariosSection({ onGastosChanged, filterParams = DE
         const payload = {
             monto: Number(monto),
             motivo: motivo.trim(),
-            fechaGasto: fechaGasto ? new Date(fechaGasto + '-03:00').toISOString() : null,
+            fechaGasto: fechaGasto ? `${fechaGasto}:00` : null,
             categoria,
             personaInvolucrada: persona.trim() || null
         };
@@ -182,7 +179,7 @@ export default function GastosVariosSection({ onGastosChanged, filterParams = DE
             // Focus back to start
             montoRef.current?.focus();
         } catch (error) {
-            console.error("Error saving gasto:", error);
+            logger.error("[GastosVariosSection::handleSubmit]", error);
             // Vector 2: Force refetch on failure
             loadGastos();
         } finally {
@@ -218,7 +215,7 @@ export default function GastosVariosSection({ onGastosChanged, filterParams = DE
             if (onGastosChanged) onGastosChanged();
             loadGastos();
         } catch (error) {
-            console.error("Error canceling gasto:", error);
+            logger.error("[GastosVariosSection::handleCancelSubmit]", error);
             // Vector 2: Force refetch on failure
             loadGastos();
         } finally {
@@ -281,7 +278,7 @@ export default function GastosVariosSection({ onGastosChanged, filterParams = DE
             motivo: compraAsociada
                 ? `Ajuste de Importación (Factura: ${compraAsociada.nroComprobante})`
                 : `Ajuste de Importación (Factura Real: $${costoFinal.toFixed(2)})`,
-            fechaGasto: getLocalDatetimeLocal() ? new Date(getLocalDatetimeLocal() + '-03:00').toISOString() : null,
+            fechaGasto: getLocalDatetimeLocal() ? `${getLocalDatetimeLocal()}:00` : null,
             categoria: 'Ajuste Importación',
             personaInvolucrada: 'Ajuste Automático',
             compraId: compraAsociada ? compraAsociada.id : null
@@ -294,7 +291,7 @@ export default function GastosVariosSection({ onGastosChanged, filterParams = DE
             if (onGastosChanged) onGastosChanged();
             setShowImportAssistant(false);
         } catch (error) {
-            console.error("Error saving import adjustment:", error);
+            logger.error("[GastosVariosSection::handleImportAssistantConfirm]", error);
         }
     };
 
@@ -462,14 +459,19 @@ export default function GastosVariosSection({ onGastosChanged, filterParams = DE
                                             )}
                                         </td>
                                         <td data-label="Acciones">
-                                            {!g.anulado && (
-                                                <button
-                                                    className="btn-delete-small"
-                                                    onClick={() => openCancelModal(g)}
-                                                >
-                                                    Anular
-                                                </button>
-                                            )}
+                                            {!g.anulado && (() => {
+                                                const cancelLocked = !isSupervisor && toDateKeyArgentina(g.fechaGasto) < getTodayArgentina();
+                                                return (
+                                                    <button
+                                                        className="btn-delete-small"
+                                                        onClick={() => openCancelModal(g)}
+                                                        disabled={cancelLocked}
+                                                        title={cancelLocked ? 'Solo un Administrador o Dueño puede anular gastos de días anteriores.' : undefined}
+                                                    >
+                                                        Anular
+                                                    </button>
+                                                );
+                                            })()}
                                         </td>
                                     </tr>
                                 ))}

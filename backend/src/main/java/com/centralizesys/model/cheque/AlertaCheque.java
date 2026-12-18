@@ -3,6 +3,7 @@ package com.centralizesys.model.cheque;
 import lombok.*;
 
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 
 @Data
 @NoArgsConstructor
@@ -20,6 +21,9 @@ public class AlertaCheque {
 
     // Transient field for UI display
     private String metodoPagoNombre;
+
+    // Transient Pattern A timestamp: when a COBRADO cheque was cashed (COALESCE(pv.fecha_pago, pd.fecha_pago))
+    private LocalDateTime fechaPagoCobro;
 
     public void setMonto(Double monto) {
         this.monto = (monto != null) ? monto : 0.0;

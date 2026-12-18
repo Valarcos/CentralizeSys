@@ -15,6 +15,9 @@ services:
     # The file .env will live in the backend directory.
     env_file:
       - ./backend/.env
+    environment:
+      TZ: America/Argentina/Buenos_Aires
+      PGTZ: America/Argentina/Buenos_Aires
 
     # Ports mapping: "HostPort:ContainerPort"
     # 5432 is the standard PostgreSQL port. This maps your Windows PC's 5432 to the container's 5432.

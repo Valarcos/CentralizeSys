@@ -5,19 +5,20 @@ import com.centralizesys.exception.InfrastructureException;
 import com.centralizesys.model.sales.DetalleVenta;
 import com.centralizesys.model.sales.PagoVenta;
 import com.centralizesys.model.sales.Venta;
+import com.centralizesys.util.Constants;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.namedparam.BeanPropertySqlParameterSource;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.core.namedparam.SqlParameterSource;
-import org.springframework.jdbc.core.namedparam.SqlParameterSourceUtils;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Repository;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 @Repository
@@ -35,6 +36,14 @@ public class VentaRepository {
     private static final String MONTO = "monto";
     private static final String USUARIO_ID = "usuarioId";
     private static final String METODO_PAGO_ID = "metodoPagoId";
+    private static final String PARAM_FECHA_PAGO = "fechaPago";
+    private static final String PARAM_ES_SENA = "esSena";
+    private static final String PARAM_ES_CHEQUE = "esCheque";
+    private static final String PARAM_FECHA_ANULACION = "fechaAnulacion";
+    private static final String PARAM_NUEVO_ESTADO = "nuevoEstado";
+    private static final String PARAM_TIPO_REEMBOLSO = "tipoReembolso";
+    private static final String PARAM_ESTADO_ESPERADO = "estadoEsperado";
+    private static final String PARAM_FECHA = "fecha";
 
     public VentaRepository(JdbcTemplate jdbcTemplate) {
         this.jdbcTemplate = jdbcTemplate;
@@ -47,7 +56,7 @@ public class VentaRepository {
         Long usuarioId = rs.wasNull() ? null : usuarioIdVal;
         Venta v = new Venta();
         v.setId(rs.getLong("id"));
-        v.setFecha(rs.getObject("fecha", LocalDateTime.class));
+        v.setFecha(rs.getObject(PARAM_FECHA, LocalDateTime.class));
         v.setFechaCreacion(rs.getObject("fecha_creacion", LocalDateTime.class));
         v.setClienteNombre(rs.getString("cliente_nombre"));
         // clienteId is set below with null-safe helper
@@ -61,6 +70,8 @@ public class VentaRepository {
         v.setCostoTotal(getNullableDouble(rs, "costo_total"));
         v.setCantidadProductos(getNullableLong(rs, "cantidad_productos"));
         v.setVersion(rs.getInt("version"));
+        v.setFechaAnulacion(rs.getObject("fecha_anulacion", LocalDateTime.class));
+        v.setTipoReembolsoAnulacion(rs.getString("tipo_reembolso_anulacion"));
 
         v.setClienteId(getNullableLong(rs, "cliente_id"));
         return v;
@@ -102,6 +113,12 @@ public class VentaRepository {
         boolean anulado = rs.getBoolean(FIELD_ANULADO);
         if (rs.wasNull()) anulado = false;
 
+        boolean esSena = rs.getBoolean("es_sena");
+        if (rs.wasNull()) esSena = false;
+
+        boolean esCheque = rs.getBoolean("es_cheque");
+        if (rs.wasNull()) esCheque = false;
+
         Long usuarioIdVal = rs.getLong("usuario_id");
         if (rs.wasNull()) usuarioIdVal = null;
 
@@ -112,7 +129,10 @@ public class VentaRepository {
                 rs.getDouble(MONTO),
                 rs.getObject("fecha_pago", LocalDateTime.class),
                 anulado,
-                usuarioIdVal);
+                usuarioIdVal,
+                esSena,
+                rs.getObject("fecha_anulacion", LocalDateTime.class),
+                esCheque);
     };
 
     // --- WRITE OPERATIONS ---
@@ -174,36 +194,63 @@ public class VentaRepository {
 
     public void savePagos(List<PagoVenta> pagos) {
         if (pagos.isEmpty()) return;
+        LocalDateTime defaultNow = Constants.nowArt();
         String sql = """
-                INSERT INTO pagos_venta (venta_id, metodo_pago_id, monto, fecha_pago, anulado, usuario_id) 
-                VALUES (:ventaId, :metodoPagoId, :monto, COALESCE(:fechaPago, CURRENT_TIMESTAMP), COALESCE(:anulado, false), :usuarioId)
+                INSERT INTO pagos_venta (venta_id, metodo_pago_id, monto, fecha_pago, anulado, es_sena, usuario_id)
+                VALUES (:ventaId, :metodoPagoId, :monto, :fechaPago, COALESCE(:anulado, false), COALESCE(:esSena, false), :usuarioId)
                 """;
-        SqlParameterSource[] batch = SqlParameterSourceUtils.createBatch(pagos);
+        SqlParameterSource[] batch = pagos.stream()
+                .map(p -> new MapSqlParameterSource()
+                        .addValue(VENTA_ID_PARAM, p.getVentaId())
+                        .addValue(METODO_PAGO_ID, p.getMetodoPagoId())
+                        .addValue(MONTO, p.getMonto())
+                        .addValue(PARAM_FECHA_PAGO, p.getFechaPago() != null ? p.getFechaPago() : defaultNow)
+                        .addValue(FIELD_ANULADO, Boolean.TRUE.equals(p.getAnulado()))
+                        .addValue(PARAM_ES_SENA, Boolean.TRUE.equals(p.getEsSena()))
+                        .addValue(USUARIO_ID, p.getUsuarioId()))
+                .toArray(SqlParameterSource[]::new);
         namedJdbcTemplate.batchUpdate(sql, batch);
     }
 
     public void savePagoUnico(Long ventaId, Long metodoPagoId, Double monto, Long usuarioId) {
+        savePagoUnico(ventaId, metodoPagoId, monto, usuarioId, Boolean.FALSE);
+    }
+
+    public void savePagoUnico(Long ventaId, Long metodoPagoId, Double monto, Long usuarioId, Boolean esSena) {
         String sql = """
-                INSERT INTO pagos_venta (venta_id, metodo_pago_id, monto, fecha_pago, anulado, usuario_id)
-                VALUES (:ventaId, :metodoPagoId, :monto, CURRENT_TIMESTAMP, false, :usuarioId)
+                INSERT INTO pagos_venta (venta_id, metodo_pago_id, monto, fecha_pago, anulado, es_sena, usuario_id)
+                VALUES (:ventaId, :metodoPagoId, :monto, :fechaPago, false, :esSena, :usuarioId)
                 """;
         namedJdbcTemplate.update(sql, new MapSqlParameterSource()
                 .addValue(VENTA_ID_PARAM, ventaId)
                 .addValue(METODO_PAGO_ID, metodoPagoId)
                 .addValue(MONTO, monto)
+                .addValue(PARAM_FECHA_PAGO, Constants.nowArt())
+                .addValue(PARAM_ES_SENA, Boolean.TRUE.equals(esSena))
                 .addValue(USUARIO_ID, usuarioId));
     }
 
     public Long savePagoUnicoReturningId(Long ventaId, Long metodoPagoId, Double monto, Long usuarioId) {
+        return savePagoUnicoReturningId(ventaId, metodoPagoId, monto, usuarioId, Boolean.FALSE);
+    }
+
+    public Long savePagoUnicoReturningId(Long ventaId, Long metodoPagoId, Double monto, Long usuarioId, Boolean esSena) {
+        return savePagoUnicoReturningId(ventaId, metodoPagoId, monto, usuarioId, esSena, Boolean.FALSE);
+    }
+
+    public Long savePagoUnicoReturningId(Long ventaId, Long metodoPagoId, Double monto, Long usuarioId, Boolean esSena, Boolean esCheque) {
         String sql = """
-                INSERT INTO pagos_venta (venta_id, metodo_pago_id, monto, fecha_pago, anulado, usuario_id)
-                VALUES (:ventaId, :metodoPagoId, :monto, CURRENT_TIMESTAMP, false, :usuarioId)
+                INSERT INTO pagos_venta (venta_id, metodo_pago_id, monto, fecha_pago, anulado, es_sena, es_cheque, usuario_id)
+                VALUES (:ventaId, :metodoPagoId, :monto, :fechaPago, false, :esSena, :esCheque, :usuarioId)
                 """;
         KeyHolder keyHolder = new GeneratedKeyHolder();
         MapSqlParameterSource params = new MapSqlParameterSource()
                 .addValue(VENTA_ID_PARAM, ventaId)
                 .addValue(METODO_PAGO_ID, metodoPagoId)
                 .addValue(MONTO, monto)
+                .addValue(PARAM_FECHA_PAGO, Constants.nowArt())
+                .addValue(PARAM_ES_SENA, Boolean.TRUE.equals(esSena))
+                .addValue(PARAM_ES_CHEQUE, Boolean.TRUE.equals(esCheque))
                 .addValue(USUARIO_ID, usuarioId);
 
         namedJdbcTemplate.update(sql, params, keyHolder, new String[]{"id"});
@@ -215,8 +262,10 @@ public class VentaRepository {
     }
 
     public void anularPagoVentaById(Long pagoVentaId) {
-        String sql = "UPDATE pagos_venta SET anulado = true WHERE id = :pagoVentaId";
-        namedJdbcTemplate.update(sql, new MapSqlParameterSource("pagoVentaId", pagoVentaId));
+        String sql = "UPDATE pagos_venta SET anulado = true, fecha_anulacion = :fechaAnulacion WHERE id = :pagoVentaId";
+        namedJdbcTemplate.update(sql, new MapSqlParameterSource()
+                .addValue("pagoVentaId", pagoVentaId)
+                .addValue(PARAM_FECHA_ANULACION, Constants.nowArt()));
     }
 
     // --- READ OPERATIONS ---
@@ -228,7 +277,7 @@ public class VentaRepository {
 
     public List<Venta> findVentasByClienteId(Long clienteId) {
         String sql = """
-                SELECT v.id, v.fecha, v.fecha_creacion, COALESCE(c.nombre, v.cliente_nombre) AS cliente_nombre, v.cliente_id, v.total_venta, v.descuento_global, v.recargo_global, v.saldo_generado, v.tipo_venta, v.usuario_id, v.estado, v.version,
+                SELECT v.id, v.fecha, v.fecha_creacion, COALESCE(c.nombre, v.cliente_nombre) AS cliente_nombre, v.cliente_id, v.total_venta, v.descuento_global, v.recargo_global, v.saldo_generado, v.tipo_venta, v.usuario_id, v.estado, v.version, v.fecha_anulacion, v.tipo_reembolso_anulacion,
                        (SELECT COALESCE(SUM(costo_snapshot * cantidad), 0) FROM detalles_venta WHERE venta_id = v.id AND (anulado = false OR anulado IS NULL)) as costo_total,
                        (SELECT COALESCE(SUM(cantidad), 0) FROM detalles_venta WHERE venta_id = v.id AND (anulado = false OR anulado IS NULL)) as cantidad_productos
                 FROM ventas v 
@@ -243,7 +292,7 @@ public class VentaRepository {
 
     public List<Venta> findAll() {
         String sql = """
-                SELECT v.id, v.fecha, v.fecha_creacion, COALESCE(c.nombre, v.cliente_nombre) AS cliente_nombre, v.cliente_id, v.total_venta, v.descuento_global, v.recargo_global, v.saldo_generado, v.tipo_venta, v.usuario_id, v.estado, v.version,
+                SELECT v.id, v.fecha, v.fecha_creacion, COALESCE(c.nombre, v.cliente_nombre) AS cliente_nombre, v.cliente_id, v.total_venta, v.descuento_global, v.recargo_global, v.saldo_generado, v.tipo_venta, v.usuario_id, v.estado, v.version, v.fecha_anulacion, v.tipo_reembolso_anulacion,
                        (SELECT COALESCE(SUM(costo_snapshot * cantidad), 0) FROM detalles_venta WHERE venta_id = v.id AND (anulado = false OR anulado IS NULL)) as costo_total,
                        (SELECT COALESCE(SUM(cantidad), 0) FROM detalles_venta WHERE venta_id = v.id AND (anulado = false OR anulado IS NULL)) as cantidad_productos
                 FROM ventas v 
@@ -258,7 +307,7 @@ public class VentaRepository {
 
     public Optional<Venta> findById(Long id) {
         String sql = """
-                SELECT v.id, v.fecha, v.fecha_creacion, COALESCE(c.nombre, v.cliente_nombre) AS cliente_nombre, v.cliente_id, v.total_venta, v.descuento_global, v.recargo_global, v.saldo_generado, v.tipo_venta, v.usuario_id, v.estado, v.version,
+                SELECT v.id, v.fecha, v.fecha_creacion, COALESCE(c.nombre, v.cliente_nombre) AS cliente_nombre, v.cliente_id, v.total_venta, v.descuento_global, v.recargo_global, v.saldo_generado, v.tipo_venta, v.usuario_id, v.estado, v.version, v.fecha_anulacion, v.tipo_reembolso_anulacion,
                        (SELECT COALESCE(SUM(costo_snapshot * cantidad), 0) FROM detalles_venta WHERE venta_id = v.id AND (anulado = false OR anulado IS NULL)) as costo_total,
                        (SELECT COALESCE(SUM(cantidad), 0) FROM detalles_venta WHERE venta_id = v.id AND (anulado = false OR anulado IS NULL)) as cantidad_productos
                 FROM ventas v 
@@ -314,7 +363,7 @@ public class VentaRepository {
 
     public List<Venta> findVentasByFechaBetween(java.time.LocalDateTime startDate, LocalDateTime endDate, String searchParam, int limit, int offset) {
         String sql = """
-                    SELECT v.id, v.fecha, v.fecha_creacion, COALESCE(c.nombre, v.cliente_nombre) AS cliente_nombre, v.cliente_id, v.total_venta, v.descuento_global, v.recargo_global, v.saldo_generado, v.tipo_venta, v.usuario_id, v.estado, v.version,
+                    SELECT v.id, v.fecha, v.fecha_creacion, COALESCE(c.nombre, v.cliente_nombre) AS cliente_nombre, v.cliente_id, v.total_venta, v.descuento_global, v.recargo_global, v.saldo_generado, v.tipo_venta, v.usuario_id, v.estado, v.version, v.fecha_anulacion, v.tipo_reembolso_anulacion,
                            (SELECT COALESCE(SUM(costo_snapshot * cantidad), 0) FROM detalles_venta WHERE venta_id = v.id AND (anulado = false OR anulado IS NULL)) as costo_total,
                            (SELECT COALESCE(SUM(cantidad), 0) FROM detalles_venta WHERE venta_id = v.id AND (anulado = false OR anulado IS NULL)) as cantidad_productos
                     FROM ventas v
@@ -342,7 +391,7 @@ public class VentaRepository {
 
     public List<Venta> findVentasPendientesByFechaBetween(java.time.LocalDateTime startDate, LocalDateTime endDate, int limit, int offset) {
         String sql = """
-                    SELECT v.id, v.fecha, v.fecha_creacion, COALESCE(c.nombre, v.cliente_nombre) AS cliente_nombre, v.cliente_id, v.total_venta, v.descuento_global, v.recargo_global, v.saldo_generado, v.tipo_venta, v.usuario_id, v.estado, v.version,
+                    SELECT v.id, v.fecha, v.fecha_creacion, COALESCE(c.nombre, v.cliente_nombre) AS cliente_nombre, v.cliente_id, v.total_venta, v.descuento_global, v.recargo_global, v.saldo_generado, v.tipo_venta, v.usuario_id, v.estado, v.version, v.fecha_anulacion, v.tipo_reembolso_anulacion,
                            (SELECT COALESCE(SUM(costo_snapshot * cantidad), 0) FROM detalles_venta WHERE venta_id = v.id AND (anulado = false OR anulado IS NULL)) as costo_total,
                            (SELECT COALESCE(SUM(cantidad), 0) FROM detalles_venta WHERE venta_id = v.id AND (anulado = false OR anulado IS NULL)) as cantidad_productos
                     FROM ventas v
@@ -404,7 +453,7 @@ public class VentaRepository {
         try {
             List<Integer> result = namedJdbcTemplate.queryForList(sql, new MapSqlParameterSource()
                     .addValue("id", ventaId)
-                    .addValue("estadoEsperado", estadoEsperado), Integer.class);
+                    .addValue(PARAM_ESTADO_ESPERADO, estadoEsperado), Integer.class);
             return !result.isEmpty();
         } catch (org.springframework.dao.EmptyResultDataAccessException e) {
             return false;
@@ -446,7 +495,7 @@ public class VentaRepository {
     public int updateEstadoSafeReturn(Long ventaId, String nuevoEstado) {
         String sql = "UPDATE ventas SET estado = :nuevoEstado WHERE id = :id AND estado IN ('ACTIVA', 'DEVUELTA_PARCIAL')";
         return namedJdbcTemplate.update(sql, new MapSqlParameterSource()
-                .addValue("nuevoEstado", nuevoEstado)
+                .addValue(PARAM_NUEVO_ESTADO, nuevoEstado)
                 .addValue("id", ventaId));
     }
 
@@ -460,15 +509,32 @@ public class VentaRepository {
     public int updateEstadoAtomic(Long ventaId, String nuevoEstado, String estadoEsperado) {
         String sql = "UPDATE ventas SET estado = :nuevoEstado WHERE id = :id AND estado = :estadoEsperado";
         return namedJdbcTemplate.update(sql, new MapSqlParameterSource()
-                .addValue("nuevoEstado", nuevoEstado)
+                .addValue(PARAM_NUEVO_ESTADO, nuevoEstado)
                 .addValue("id", ventaId)
-                .addValue("estadoEsperado", estadoEsperado));
+                .addValue(PARAM_ESTADO_ESPERADO, estadoEsperado));
+    }
+
+    public int updateEstadoWithAnulacionAtomic(Long ventaId, String nuevoEstado, String estadoEsperado,
+                                             LocalDateTime fechaAnulacion, String tipoReembolso) {
+        String sql = """
+                UPDATE ventas
+                SET estado = :nuevoEstado,
+                    fecha_anulacion = :fechaAnulacion,
+                    tipo_reembolso_anulacion = :tipoReembolso
+                WHERE id = :id AND estado = :estadoEsperado
+                """;
+        return namedJdbcTemplate.update(sql, new MapSqlParameterSource()
+                .addValue(PARAM_NUEVO_ESTADO, nuevoEstado)
+                .addValue(PARAM_FECHA_ANULACION, fechaAnulacion)
+                .addValue(PARAM_TIPO_REEMBOLSO, tipoReembolso)
+                .addValue("id", ventaId)
+                .addValue(PARAM_ESTADO_ESPERADO, estadoEsperado));
     }
 
     public void updateFechaAndEstado(Long ventaId, LocalDateTime nuevaFecha, String estado) {
         String sql = "UPDATE ventas SET fecha = :fecha, estado = :estado WHERE id = :id";
         namedJdbcTemplate.update(sql, new MapSqlParameterSource()
-                .addValue("fecha", nuevaFecha)
+                .addValue(PARAM_FECHA, nuevaFecha)
                 .addValue(PARAM_ESTADO, estado)
                 .addValue("id", ventaId));
     }
@@ -476,10 +542,10 @@ public class VentaRepository {
     public int updateFechaAndEstadoAtomic(Long ventaId, LocalDateTime nuevaFecha, String estado, String estadoEsperado) {
         String sql = "UPDATE ventas SET fecha = :fecha, estado = :estado WHERE id = :id AND estado = :estadoEsperado";
         return namedJdbcTemplate.update(sql, new MapSqlParameterSource()
-                .addValue("fecha", nuevaFecha)
+                .addValue(PARAM_FECHA, nuevaFecha)
                 .addValue(PARAM_ESTADO, estado)
                 .addValue("id", ventaId)
-                .addValue("estadoEsperado", estadoEsperado));
+                .addValue(PARAM_ESTADO_ESPERADO, estadoEsperado));
     }
 
     public void marcarDetallesComoAnulados(Long ventaId) {
@@ -487,7 +553,14 @@ public class VentaRepository {
         namedJdbcTemplate.update(sql, new MapSqlParameterSource("id", ventaId));
     }
 
-    public void updatePendingSaleHeader(Long id, Double nuevoTotalVenta, Double nuevoDescuentoGlobal, Double nuevoRecargoGlobal, Double saldoGenerado, Long clienteId, String clienteNombre, String tipoVenta) {
+    public record PendingSaleTotals(
+            Double totalVenta,
+            Double descuentoGlobal,
+            Double recargoGlobal,
+            Double saldoGenerado) {}
+
+    public void updatePendingSaleHeader(Long id, PendingSaleTotals totals, Long clienteId, String clienteNombre, String tipoVenta) {
+        Objects.requireNonNull(totals, "PendingSaleTotals must not be null.");
         String sql = """
                     UPDATE ventas
                     SET total_venta = :nuevoTotalVenta, 
@@ -501,10 +574,10 @@ public class VentaRepository {
                     WHERE id = :id AND estado = 'PENDIENTE'
                 """;
         int rows = namedJdbcTemplate.update(sql, new MapSqlParameterSource()
-                .addValue("nuevoTotalVenta", nuevoTotalVenta)
-                .addValue("nuevoDescuentoGlobal", nuevoDescuentoGlobal)
-                .addValue("nuevoRecargoGlobal", nuevoRecargoGlobal)
-                .addValue("saldoGenerado", saldoGenerado != null ? saldoGenerado : 0.0)
+                .addValue("nuevoTotalVenta", totals.totalVenta())
+                .addValue("nuevoDescuentoGlobal", totals.descuentoGlobal())
+                .addValue("nuevoRecargoGlobal", totals.recargoGlobal())
+                .addValue("saldoGenerado", totals.saldoGenerado() != null ? totals.saldoGenerado() : 0.0)
                 .addValue("clienteId", clienteId)
                 .addValue("clienteNombre", clienteNombre)
                 .addValue("tipoVenta", tipoVenta)
@@ -516,8 +589,10 @@ public class VentaRepository {
     }
 
     public void updatePagoAnulado(Long pagoId) {
-        String sql = "UPDATE pagos_venta SET anulado = true WHERE id = :pagoId";
-        namedJdbcTemplate.update(sql, new MapSqlParameterSource("pagoId", pagoId));
+        String sql = "UPDATE pagos_venta SET anulado = true, fecha_anulacion = :fechaAnulacion WHERE id = :pagoId";
+        namedJdbcTemplate.update(sql, new MapSqlParameterSource()
+                .addValue("pagoId", pagoId)
+                .addValue(PARAM_FECHA_ANULACION, Constants.nowArt()));
     }
 
     /**
@@ -549,14 +624,20 @@ public class VentaRepository {
      * without mutating historical rows: the negative amount offsets the original.
      */
     public void saveNegativoPago(Long ventaId, Long metodoPagoId, Double monto, Long usuarioId) {
+        saveNegativoPago(ventaId, metodoPagoId, monto, usuarioId, Boolean.FALSE);
+    }
+
+    public void saveNegativoPago(Long ventaId, Long metodoPagoId, Double monto, Long usuarioId, Boolean esSena) {
         String sql = """
-                    INSERT INTO pagos_venta (venta_id, metodo_pago_id, monto, fecha_pago, anulado, usuario_id)
-                    VALUES (:ventaId, :metodoPagoId, :monto, CURRENT_TIMESTAMP, false, :usuarioId)
+                    INSERT INTO pagos_venta (venta_id, metodo_pago_id, monto, fecha_pago, anulado, es_sena, usuario_id)
+                    VALUES (:ventaId, :metodoPagoId, :monto, :fechaPago, false, :esSena, :usuarioId)
                 """;
         namedJdbcTemplate.update(sql, new MapSqlParameterSource()
                 .addValue(VENTA_ID_PARAM, ventaId)
                 .addValue(METODO_PAGO_ID, metodoPagoId)
                 .addValue(MONTO, -Math.abs(monto))   // Always negative regardless of caller
+                .addValue(PARAM_FECHA_PAGO, Constants.nowArt())
+                .addValue(PARAM_ES_SENA, Boolean.TRUE.equals(esSena))
                 .addValue(USUARIO_ID, usuarioId));
     }
 }

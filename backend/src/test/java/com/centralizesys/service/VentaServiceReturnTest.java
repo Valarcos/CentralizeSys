@@ -9,12 +9,18 @@ import com.centralizesys.repository.DeudoresRepository;
 import com.centralizesys.repository.ProductRepository;
 import com.centralizesys.repository.StockRepository;
 import com.centralizesys.repository.VentaRepository;
+import com.centralizesys.security.CustomUserDetails;
+import com.centralizesys.util.Constants;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
 
 import java.util.List;
 import java.util.Optional;
@@ -68,6 +74,11 @@ class VentaServiceReturnTest {
     // GROUP 9: PARTIAL RETURN (Devolucion Parcial) — TDD
     // =========================================================================
 
+    @AfterEach
+    void clearSecurityContext() {
+        SecurityContextHolder.clearContext();
+    }
+
     // Helper: builds a minimal Venta for return flow tests.
     // Uses the @NoArgsConstructor + setters to avoid coupling to constructor arg order.
     private Venta buildActiveSale(Long id, Long clienteId) {
@@ -76,6 +87,7 @@ class VentaServiceReturnTest {
         v.setEstado("ACTIVA");
         v.setClienteId(clienteId);
         v.setTotalVenta(100.0);
+        v.setFecha(Constants.nowArt());
         return v;
     }
 
@@ -406,7 +418,7 @@ class VentaServiceReturnTest {
 
         com.centralizesys.model.product.Location loc = new com.centralizesys.model.product.Location(1L, "Primary");
         when(stockRepository.findAllLocations()).thenReturn(List.of(loc));
-        when(ventaRepository.updateEstadoAtomic(anyLong(), anyString(), anyString())).thenReturn(1);
+        when(ventaRepository.updateEstadoWithAnulacionAtomic(anyLong(), anyString(), anyString(), any(), anyString())).thenReturn(1);
 
         // Act
         ventaService.anularVentaHistorica(ventaId);
@@ -414,7 +426,8 @@ class VentaServiceReturnTest {
         // Assert
         // Original quantity was 5. Already returned was 2. So it should only restock 3.
         verify(stockRepository).addStock(99L, 1L, 3L);
-        verify(ventaRepository).updateEstadoAtomic(ventaId, "ANULADA", "ACTIVA");
+        verify(ventaRepository).updateEstadoWithAnulacionAtomic(eq(ventaId), eq("ANULADA"), eq("ACTIVA"), any(), eq(Constants.REEMBOLSO_SOLO_ANULACION));
+        verify(alertaChequeRepository).cancelarChequesPendientesByVentaId(ventaId);
     }
 
     @Test
@@ -425,11 +438,180 @@ class VentaServiceReturnTest {
         Venta venta = buildActiveSale(ventaId, 10L);
         venta.setEstado("DEVUELTA_PARCIAL");
 
+        when(ventaRepository.lockVentaForUpdate(ventaId, "ACTIVA")).thenReturn(false);
         when(ventaRepository.findById(ventaId)).thenReturn(Optional.of(venta));
 
         // Act & Assert
         BusinessRuleException ex = assertThrows(BusinessRuleException.class, () ->
                 ventaService.anularVentaHistorica(ventaId));
         assertEquals("Solo se pueden anular ventas con estado ACTIVA.", ex.getMessage());
+    }
+
+    @Test
+    @DisplayName("DEV-11: 100% return transitions sale to DEVUELTA_TOTAL (not ANULADA) and cancels pending cheques")
+    void devolucion_FullReturn_TransitionsToDevueltaTotal() {
+        Long ventaId = 1L;
+        Long detalleId = 5L;
+        Venta venta = buildActiveSale(ventaId, 10L);
+        DetalleVenta detalle = buildDetalle(detalleId, ventaId, 99L, 2L, 50.0);
+
+        when(ventaRepository.lockVentaForReturn(ventaId)).thenReturn(true);
+        when(ventaRepository.findById(ventaId)).thenReturn(Optional.of(venta));
+        when(ventaRepository.findDetalleByIdForUpdate(detalleId)).thenReturn(Optional.of(detalle));
+        when(devolucionesRepository.sumCantidadDevueltaByDetalleId(detalleId)).thenReturn(0L, 2L);
+        when(stockRepository.findAllLocations()).thenReturn(List.of(new com.centralizesys.model.product.Location(1L, "Primary")));
+        when(ventaRepository.findDetallesByVentaId(ventaId)).thenReturn(List.of(detalle));
+        when(ventaRepository.updateEstadoSafeReturn(ventaId, Constants.ESTADO_DEVUELTA_TOTAL)).thenReturn(1);
+
+        DevolucionRequest request = new DevolucionRequest();
+        DevolucionRequest.DevolucionItemRequest item = new DevolucionRequest.DevolucionItemRequest();
+        item.setDetalleVentaId(detalleId);
+        item.setCantidadDevuelta(2L);
+        request.setItems(List.of(item));
+        request.setTipoReembolso(Constants.REEMBOLSO_SALDO);
+
+        ventaService.registrarDevolucionParcial(ventaId, request, 2L);
+
+        verify(ventaRepository).updateEstadoSafeReturn(ventaId, Constants.ESTADO_DEVUELTA_TOTAL);
+        verify(ventaRepository, never()).updateEstadoSafeReturn(ventaId, Constants.ESTADO_ANULADA);
+        verify(alertaChequeRepository).cancelarChequesPendientesByVentaId(ventaId);
+    }
+
+    @Test
+    @DisplayName("DEV-12 (VULN-08): Debt offset during return uses internal DEVOLUCION payment method")
+    void devolucion_DebtOffset_UsesInternalDevolucionMethod() {
+        Long ventaId = 1L;
+        Long detalleId = 5L;
+        Venta venta = buildActiveSale(ventaId, 10L);
+        DetalleVenta detalle = buildDetalle(detalleId, ventaId, 99L, 2L, 50.0);
+        com.centralizesys.model.debt.DeudaResponse deuda = new com.centralizesys.model.debt.DeudaResponse(
+                33L, ventaId, "Client", 10L, 100.0, Constants.nowArt(), "PENDIENTE", 100.0, null);
+        com.centralizesys.model.sales.MetodoPago devolucionMethod =
+                new com.centralizesys.model.sales.MetodoPago(77L, Constants.ACRONIMO_DEVOLUCION, "Devolución", false);
+
+        when(ventaRepository.lockVentaForReturn(ventaId)).thenReturn(true);
+        when(ventaRepository.findById(ventaId)).thenReturn(Optional.of(venta));
+        when(deudoresRepository.findByVentaId(ventaId)).thenReturn(Optional.of(deuda));
+        when(ventaRepository.findDetalleByIdForUpdate(detalleId)).thenReturn(Optional.of(detalle));
+        when(devolucionesRepository.sumCantidadDevueltaByDetalleId(detalleId)).thenReturn(0L, 1L);
+        when(stockRepository.findAllLocations()).thenReturn(List.of(new com.centralizesys.model.product.Location(1L, "Primary")));
+        when(deudoresRepository.deductDeudaAtomic(33L, 50.0, 100.0)).thenReturn(1);
+        when(metodoPagoRepository.findByAcronimo(Constants.ACRONIMO_DEVOLUCION)).thenReturn(Optional.of(devolucionMethod));
+        when(ventaRepository.findDetallesByVentaId(ventaId)).thenReturn(List.of(detalle));
+        when(ventaRepository.updateEstadoSafeReturn(ventaId, Constants.ESTADO_DEVUELTA_PARCIAL)).thenReturn(1);
+
+        DevolucionRequest request = new DevolucionRequest();
+        DevolucionRequest.DevolucionItemRequest item = new DevolucionRequest.DevolucionItemRequest();
+        item.setDetalleVentaId(detalleId);
+        item.setCantidadDevuelta(1L);
+        request.setItems(List.of(item));
+        request.setTipoReembolso(Constants.REEMBOLSO_SALDO);
+
+        ventaService.registrarDevolucionParcial(ventaId, request, 2L);
+
+        verify(deudoresRepository).insertarPagoDeuda(eq(33L), eq(77L), eq(50.0), anyString(), eq(2L));
+    }
+
+    @Test
+    @DisplayName("DEV-13 (Risk 2): EFECTIVO refund blocked when uncollected PENDIENTE cheque exists")
+    void devolucion_Throws_EfectivoWhenPendingChequeExists() {
+        Long ventaId = 1L;
+        Venta venta = buildActiveSale(ventaId, 10L);
+        com.centralizesys.model.cheque.AlertaCheque pendingCheque =
+                new com.centralizesys.model.cheque.AlertaCheque(10L, ventaId, 100.0, Constants.todayArt().plusDays(5), "PENDIENTE", null, null);
+
+        when(ventaRepository.lockVentaForReturn(ventaId)).thenReturn(true);
+        when(ventaRepository.findById(ventaId)).thenReturn(Optional.of(venta));
+        when(deudoresRepository.findByVentaId(ventaId)).thenReturn(Optional.empty());
+        when(alertaChequeRepository.findByVentaId(ventaId)).thenReturn(List.of(pendingCheque));
+
+        DevolucionRequest request = new DevolucionRequest();
+        DevolucionRequest.DevolucionItemRequest item = new DevolucionRequest.DevolucionItemRequest();
+        item.setDetalleVentaId(5L);
+        item.setCantidadDevuelta(1L);
+        request.setItems(List.of(item));
+        request.setTipoReembolso(Constants.REEMBOLSO_EFECTIVO);
+
+        BusinessRuleException ex = assertThrows(BusinessRuleException.class,
+                () -> ventaService.registrarDevolucionParcial(ventaId, request, 2L));
+        assertTrue(ex.getMessage().contains("cheques pendientes"));
+    }
+
+    @Test
+    @DisplayName("Pattern A: EMPLEADO blocked from prior-day EFECTIVO return, allowed on SALDO return")
+    void devolucion_PatternA_EmpleadoPriorDayCashBlocked_SaldoAllowed() {
+        Long ventaId = 1L;
+        Long detalleId = 5L;
+        Venta priorDaySale = buildActiveSale(ventaId, 10L);
+        priorDaySale.setFecha(Constants.nowArt().minusDays(1));
+        DetalleVenta detalle = buildDetalle(detalleId, ventaId, 99L, 2L, 50.0);
+
+        CustomUserDetails emp = new CustomUserDetails(
+                2L, "emp@test.com", "pass", "Empleado",
+                List.of(new SimpleGrantedAuthority("ROLE_EMPLEADO")));
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(emp, null, emp.getAuthorities()));
+
+        when(ventaRepository.lockVentaForReturn(ventaId)).thenReturn(true);
+        when(ventaRepository.findById(ventaId)).thenReturn(Optional.of(priorDaySale));
+
+        DevolucionRequest cashReq = new DevolucionRequest();
+        DevolucionRequest.DevolucionItemRequest item = new DevolucionRequest.DevolucionItemRequest();
+        item.setDetalleVentaId(detalleId);
+        item.setCantidadDevuelta(1L);
+        cashReq.setItems(List.of(item));
+        cashReq.setTipoReembolso(Constants.REEMBOLSO_EFECTIVO);
+
+        BusinessRuleException ex = assertThrows(BusinessRuleException.class,
+                () -> ventaService.registrarDevolucionParcial(ventaId, cashReq, 2L));
+        assertEquals(Constants.ERR_SUPERVISOR_REQUIRED_PRIOR_CASH_REFUND, ex.getMessage());
+
+        // Same prior-day sale with SALDO succeeds for EMPLEADO
+        when(ventaRepository.findDetalleByIdForUpdate(detalleId)).thenReturn(Optional.of(detalle));
+        when(devolucionesRepository.sumCantidadDevueltaByDetalleId(detalleId)).thenReturn(0L, 1L);
+        when(stockRepository.findAllLocations()).thenReturn(List.of(new com.centralizesys.model.product.Location(1L, "Primary")));
+        when(ventaRepository.findDetallesByVentaId(ventaId)).thenReturn(List.of(detalle));
+        when(ventaRepository.updateEstadoSafeReturn(ventaId, Constants.ESTADO_DEVUELTA_PARCIAL)).thenReturn(1);
+
+        DevolucionRequest saldoReq = new DevolucionRequest();
+        saldoReq.setItems(List.of(item));
+        saldoReq.setTipoReembolso(Constants.REEMBOLSO_SALDO);
+
+        assertDoesNotThrow(() -> ventaService.registrarDevolucionParcial(ventaId, saldoReq, 2L));
+        verify(clienteRepository).addSaldo(10L, 50.0);
+    }
+
+    @Test
+    @DisplayName("LOW-01: blank tipoReembolso ('') normalizes to SALDO across both devoluciones_venta and applyRefund")
+    void devolucion_BlankTipoReembolso_NormalizesToSaldo() {
+        Long ventaId = 1L;
+        Long clienteId = 10L;
+        Long detalleId = 5L;
+        Long usuarioId = 2L;
+
+        Venta venta = buildActiveSale(ventaId, clienteId);
+        DetalleVenta detalle = buildDetalle(detalleId, ventaId, 99L, 3L, 100.0);
+
+        when(ventaRepository.lockVentaForReturn(ventaId)).thenReturn(true);
+        when(ventaRepository.findById(ventaId)).thenReturn(Optional.of(venta));
+        when(deudoresRepository.findByVentaId(ventaId)).thenReturn(Optional.empty());
+        when(alertaChequeRepository.findByVentaId(ventaId)).thenReturn(List.of());
+        when(ventaRepository.findDetalleByIdForUpdate(detalleId)).thenReturn(Optional.of(detalle));
+        when(devolucionesRepository.sumCantidadDevueltaByDetalleId(detalleId)).thenReturn(0L, 1L);
+        when(stockRepository.findAllLocations()).thenReturn(List.of(new com.centralizesys.model.product.Location(1L, "Primary")));
+        when(ventaRepository.findDetallesByVentaId(ventaId)).thenReturn(List.of(detalle));
+        when(ventaRepository.updateEstadoSafeReturn(ventaId, Constants.ESTADO_DEVUELTA_PARCIAL)).thenReturn(1);
+
+        DevolucionRequest request = new DevolucionRequest();
+        DevolucionRequest.DevolucionItemRequest item = new DevolucionRequest.DevolucionItemRequest();
+        item.setDetalleVentaId(detalleId);
+        item.setCantidadDevuelta(1L);
+        request.setItems(List.of(item));
+        request.setTipoReembolso("");
+
+        ventaService.registrarDevolucionParcial(ventaId, request, usuarioId);
+
+        verify(devolucionesRepository).save(eq(ventaId), eq(detalleId), eq(1L), eq(100.0), eq(Constants.REEMBOLSO_SALDO), any(), eq(usuarioId));
+        verify(clienteRepository).addSaldo(clienteId, 100.0);
     }
 }

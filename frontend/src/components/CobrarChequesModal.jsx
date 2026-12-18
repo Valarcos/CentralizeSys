@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef } from 'react';
 import api from '../services/api';
-import { formatDate } from '../utils/format';
+import { formatDate, getTodayArgentina, toDateKeyArgentina } from '../utils/format';
+import { isSupervisorRole, isSelectablePaymentMethod } from '../utils/uiGuards';
+import { logger } from '../utils/logger';
 import toast from 'react-hot-toast';
 import ConfirmationModal from './ConfirmationModal';
 import './CobrarChequesModal.css';
@@ -30,6 +32,7 @@ export default function CobrarChequesModal({ isOpen, onClose, onSuccess, ventaIt
     const [isSubmitting, setIsSubmitting] = useState(false);
     const isSubmittingRef = useRef(false);
     const isMounted = useRef(true);
+    const isSupervisor = isSupervisorRole();
 
     useEffect(() => {
         isMounted.current = true;
@@ -54,7 +57,7 @@ export default function CobrarChequesModal({ isOpen, onClose, onSuccess, ventaIt
             });
             setSelectedMethods(methods);
         } catch (err) {
-            console.error('Error loading installments:', err);
+            logger.error('[CobrarChequesModal::fetchInstallments]', err);
             // Error handled by global api interceptor
         } finally {
             if (isMounted.current) setLoading(false);
@@ -75,7 +78,7 @@ export default function CobrarChequesModal({ isOpen, onClose, onSuccess, ventaIt
             await fetchInstallments();
             if (onSuccess) onSuccess();
         } catch (err) {
-            console.error(errorContext, err);
+            logger.error(errorContext, err);
             // Vector 2: Force re-fetch on failure
             await fetchInstallments();
         } finally {
@@ -261,10 +264,11 @@ export default function CobrarChequesModal({ isOpen, onClose, onSuccess, ventaIt
                                                     {(paymentMethods || [])
                                                         .filter(m => {
                                                             const desc = (m.descripcion || '').toLowerCase();
+                                                            // TODO(EPIC): VULN-05 — disallow 'SALDO' method selection on cheque collection unless backed by wallet settlement
                                                             return !desc.includes('cheque')
                                                                 && !desc.includes('e-check')
                                                                 && !desc.includes('echeck')
-                                                                && m.activo !== false;
+                                                                && isSelectablePaymentMethod(m);
                                                         })
                                                         .map(m => (
                                                             <option key={m.id} value={m.id}>{m.descripcion}</option>
@@ -290,33 +294,37 @@ export default function CobrarChequesModal({ isOpen, onClose, onSuccess, ventaIt
                                             </div>
                                         )}
 
-                                        {!isPending && cheque.estado === 'COBRADO' && (
-                                            <div className="ccm-installment-action ccm-installment-action--cobrado">
-                                                <span className="ccm-cobrado-method">
-                                                    Método: {cheque.metodoPagoNombre || 'Desconocido'}
-                                                </span>
-                                                <div className="ccm-cobrado-actions">
-                                                    <button
-                                                        className="ccm-undo-btn"
-                                                        onClick={() => handleCancelarCobro(cheque)}
-                                                        disabled={isSubmitting || cobrandoId !== null}
-                                                        title="Revertir cobro y volver a estado Pendiente"
-                                                        aria-label={`Deshacer cobro de $${cheque.monto.toFixed(2)}`}
-                                                    >
-                                                        {isCobrandoThis ? 'Revirtiendo...' : '↩️ Deshacer'}
-                                                    </button>
-                                                    <button
-                                                        className="ccm-anular-btn"
-                                                        onClick={() => handleAnularCheque(cheque)}
-                                                        disabled={isSubmitting || cobrandoId !== null}
-                                                        title="Anular cheque y revertir su cobro asociado"
-                                                        aria-label={`Anular cheque de $${cheque.monto.toFixed(2)}`}
-                                                    >
-                                                        {isCobrandoThis ? 'Anulando...' : 'Anular'}
-                                                    </button>
+                                        {!isPending && cheque.estado === 'COBRADO' && (() => {
+                                            const cobroDateStr = cheque.fechaPagoCobro || cheque.fecha_pago_cobro;
+                                            const chequeLocked = !isSupervisor && Boolean(cobroDateStr) && toDateKeyArgentina(cobroDateStr) < getTodayArgentina();
+                                            return (
+                                                <div className="ccm-installment-action ccm-installment-action--cobrado">
+                                                    <span className="ccm-cobrado-method">
+                                                        Método: {cheque.metodoPagoNombre || 'Desconocido'}
+                                                    </span>
+                                                    <div className="ccm-cobrado-actions">
+                                                        <button
+                                                            className="ccm-undo-btn"
+                                                            onClick={() => handleCancelarCobro(cheque)}
+                                                            disabled={isSubmitting || cobrandoId !== null || chequeLocked}
+                                                            title={chequeLocked ? 'Solo un Administrador o Dueño puede revertir cobros de días anteriores.' : 'Revertir cobro y volver a estado Pendiente'}
+                                                            aria-label={`Deshacer cobro de $${cheque.monto.toFixed(2)}`}
+                                                        >
+                                                            {isCobrandoThis ? 'Revirtiendo...' : '↩️ Deshacer'}
+                                                        </button>
+                                                        <button
+                                                            className="ccm-anular-btn"
+                                                            onClick={() => handleAnularCheque(cheque)}
+                                                            disabled={isSubmitting || cobrandoId !== null || chequeLocked}
+                                                            title={chequeLocked ? 'Solo un Administrador o Dueño puede revertir cobros de días anteriores.' : 'Anular cheque y revertir su cobro asociado'}
+                                                            aria-label={`Anular cheque de $${cheque.monto.toFixed(2)}`}
+                                                        >
+                                                            {isCobrandoThis ? 'Anulando...' : 'Anular'}
+                                                        </button>
+                                                    </div>
                                                 </div>
-                                            </div>
-                                        )}
+                                            );
+                                        })()}
                                     </div>
                                 );
                             })

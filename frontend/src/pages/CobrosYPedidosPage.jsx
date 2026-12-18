@@ -1,11 +1,11 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useBlocker, useNavigate, useLocation } from 'react-router-dom';
 import api from '../services/api';
-import { formatCurrency, formatDate, formatDateOnly, formatTimeArgentina } from '../utils/format';
+import { formatCurrency, formatDate, formatDateOnly, formatTimeArgentina, toDateKeyArgentina, getTodayArgentina } from '../utils/format';
 import toast from 'react-hot-toast';
 import SalesDetailModal from '../components/SalesDetailModal';
 import ConfirmationModal from '../components/ConfirmationModal';
-import CancellationModal from '../components/CancellationModal';
+import ReversalChoiceModal from '../components/ReversalChoiceModal';
 import FinalizeConfirmationModal from '../components/FinalizeConfirmationModal';
 import CobrarChequesModal from '../components/CobrarChequesModal';
 import CheckoutChequeModal from '../components/CheckoutChequeModal';
@@ -13,7 +13,13 @@ import { printDeudaReceipt, printPendingReceipt, printVentaReceipt } from '../se
 import { blockNonNumericKeys, sanitizeNumericPaste, enforceMoneyFormat } from '../utils/numericInput';
 import { APP_REVALIDATE_EVENT } from '../utils/appEvents';
 import { getApiErrorMessage } from '../utils/apiError';
-import { isUserInteracting } from '../utils/uiGuards';
+import {
+    isUserInteracting,
+    isSupervisorRole,
+    isRegisteredClientId,
+    isSelectablePaymentMethod,
+    ACRONIMO_SALDO
+} from '../utils/uiGuards';
 import { logger } from '../utils/logger';
 import {
     PENDING_SALES_CHANNEL,
@@ -31,6 +37,7 @@ const MIN_AUTO_REFRESH_GAP_MS = 30000;  // Skip an automatic refresh if any fetc
 // Same-browser cross-tab channel consumed by VentaPage when a pending sale is being edited
 
 export default function CobrosYPedidosPage() {
+    const isSupervisor = isSupervisorRole();
     const location = useLocation();
     const navigate = useNavigate();
     const [items, setItems] = useState([]);
@@ -560,10 +567,10 @@ export default function CobrosYPedidosPage() {
     const totalPaid = payments.reduce((sum, p) => sum + p.amount, 0);
     const remainingDebt = selectedItem ? Math.max(0, selectedItem.saldo_restante - totalPaid) : 0;
     const availableMethods = paymentMethods.filter(m => {
-        if (m.activo === false) return false;
+        if (!isSelectablePaymentMethod(m)) return false;
         const acronimo = (m.acronimo || '').toUpperCase();
 
-        if (acronimo === 'SALDO' && (!selectedItem || !selectedItem.cliente_id)) {
+        if (acronimo === ACRONIMO_SALDO && (!selectedItem || !selectedItem.cliente_id)) {
             return false;
         }
 
@@ -591,7 +598,7 @@ export default function CobrosYPedidosPage() {
             if (!isMounted.current) return;
             setViewSale(response?.data);
             setViewItemInfo(item);
-        } catch (error) {
+        } catch {
             toast.error("Error al cargar detalles");
         } finally {
             if (isMounted.current) setIsLoadingSale(false);
@@ -687,12 +694,15 @@ export default function CobrosYPedidosPage() {
         setItemToCancel(item);
     };
 
-    const confirmCancelPedido = async () => {
+    const confirmCancelPedido = async (tipoReembolso = null) => {
         if (!itemToCancel || isSubmittingRef.current || isSubmitting) return;
         try {
             isSubmittingRef.current = true;
             if (isMounted.current) setIsSubmitting(true);
-            await api.post(`/ventas/${itemToCancel.id_referencia}/cancelar`);
+            await api.post(
+                `/ventas/${itemToCancel.id_referencia}/cancelar`,
+                tipoReembolso ? { tipoReembolso } : {}
+            );
             broadcastPendingUpdate(itemToCancel.id_referencia);
             toast.success("Pedido cancelado exitosamente. Stock retornado.");
             await fetchItems();
@@ -1114,9 +1124,20 @@ export default function CobrosYPedidosPage() {
                                                         >
                                                             {isSubmitting ? 'Procesando...' : '✅ Finalizar'}
                                                         </button>
-                                                        <button className="btn-delete" onClick={() => handleCancelarPedido(item)} disabled={isSubmitting}>
-                                                            ❌ Cancelar
-                                                        </button>
+                                                        {(() => {
+                                                            const hasPaidOrCheque = (item.monto_pagado || 0) > 0 || Boolean(item.has_cheque);
+                                                            const cancelLocked = hasPaidOrCheque && !isSupervisor;
+                                                            return (
+                                                                <button
+                                                                    className="btn-delete"
+                                                                    onClick={() => handleCancelarPedido(item)}
+                                                                    disabled={isSubmitting || cancelLocked}
+                                                                    title={cancelLocked ? 'Solo un Administrador o Dueño puede cancelar pedidos con pagos o cheques registrados.' : 'Cancelar pedido'}
+                                                                >
+                                                                    ❌ Cancelar
+                                                                </button>
+                                                            );
+                                                        })()}
                                                     </div>
                                                 )}
                                             </div>
@@ -1258,7 +1279,7 @@ export default function CobrosYPedidosPage() {
                                     </span>
                                 </h5>
                                 <ul className="payment-modal-list" ref={historicalPaymentsListRef}>
-                                    {(historicalPayments || []).map((p, idx) => {
+                                    {(historicalPayments || []).map((p) => {
                                         const methodId = p.metodo_pago_id || p.metodoPagoId;
                                         const methodObj = paymentMethods.find(m => m.id === methodId);
                                         const methodName = methodObj ? methodObj.descripcion : 'Desconocido';
@@ -1280,21 +1301,32 @@ export default function CobrosYPedidosPage() {
                                                     </span>
                                                 )}
                                             </span>
-                                                <button
-                                                    className="payment-modal-list-btn"
-                                                    onClick={() => cancelHistoricalPayment(p.id)}
-                                                    style={{
-                                                        background: 'none',
-                                                        color: isLinkedToCheque ? '#94a3b8' : '#dc3545',
-                                                        cursor: isLinkedToCheque ? 'not-allowed' : 'pointer',
-                                                        borderRadius: '4px',
-                                                        border: `1px solid ${isLinkedToCheque ? '#cbd5e1' : '#dc3545'}`
-                                                    }}
-                                                    disabled={isSubmitting || isLinkedToCheque}
-                                                    title={isLinkedToCheque ? "Para anular este pago, hágalo desde la sección Cheques Asociados" : undefined}
-                                                >
-                                                    Anular
-                                                </button>
+                                                {(() => {
+                                                    const isPriorDayPayment = toDateKeyArgentina(p.fecha_pago || p.fechaPago) < getTodayArgentina();
+                                                    const paymentLocked = isPriorDayPayment && !isSupervisor;
+                                                    const btnDisabled = isSubmitting || isLinkedToCheque || paymentLocked;
+                                                    return (
+                                                        <button
+                                                            className="payment-modal-list-btn"
+                                                            onClick={() => cancelHistoricalPayment(p.id)}
+                                                            style={{
+                                                                background: 'none',
+                                                                color: (isLinkedToCheque || paymentLocked) ? '#94a3b8' : '#dc3545',
+                                                                cursor: btnDisabled ? 'not-allowed' : 'pointer',
+                                                                borderRadius: '4px',
+                                                                border: `1px solid ${(isLinkedToCheque || paymentLocked) ? '#cbd5e1' : '#dc3545'}`
+                                                            }}
+                                                            disabled={btnDisabled}
+                                                            title={isLinkedToCheque
+                                                                ? 'Para anular este pago, hágalo desde la sección Cheques Asociados'
+                                                                : paymentLocked
+                                                                    ? 'Solo un Administrador o Dueño puede anular pagos de días anteriores.'
+                                                                    : undefined}
+                                                        >
+                                                            Anular
+                                                        </button>
+                                                    );
+                                                })()}
                                             </li>
                                         );
                                     })}
@@ -1321,6 +1353,8 @@ export default function CobrosYPedidosPage() {
                                         const isPending = c.estado === 'PENDIENTE';
                                         const isCobrado = c.estado === 'COBRADO';
                                         const isCobrandoThis = false;
+                                        const cobroDateStr = c.fechaPagoCobro || c.fecha_pago_cobro;
+                                        const chequeLocked = isCobrado && Boolean(cobroDateStr) && toDateKeyArgentina(cobroDateStr) < getTodayArgentina() && !isSupervisor;
 
                                         return (
                                             <li key={c.id}>
@@ -1355,7 +1389,7 @@ export default function CobrosYPedidosPage() {
                                                             <option value="">Seleccione Método...</option>
                                                             {paymentMethods
                                                                 .filter(m => {
-                                                                    if (m.activo === false) return false;
+                                                                    if (!isSelectablePaymentMethod(m)) return false;
                                                                     const desc = (m.descripcion || '').toLowerCase();
                                                                     return !desc.includes('cheque') && !desc.includes('e-check') && !desc.includes('echeck');
                                                                 })
@@ -1434,14 +1468,14 @@ export default function CobrosYPedidosPage() {
                                                         <button
                                                             className="payment-modal-list-btn"
                                                             onClick={() => handleCancelarCobroCheque(c)}
-                                                            disabled={isSubmitting}
+                                                            disabled={isSubmitting || chequeLocked}
                                                             style={{
-                                                                backgroundColor: '#f59e0b',
+                                                                backgroundColor: chequeLocked ? '#cbd5e1' : '#f59e0b',
                                                                 color: 'white',
                                                                 border: 'none',
                                                                 margin: '0px',
                                                                 borderRadius: '4px',
-                                                                cursor: isSubmitting ? 'not-allowed' : 'pointer',
+                                                                cursor: (isSubmitting || chequeLocked) ? 'not-allowed' : 'pointer',
                                                                 padding: '0px 0px',
                                                                 height: '24px',
                                                                 lineHeight: '24px',
@@ -1450,7 +1484,7 @@ export default function CobrosYPedidosPage() {
                                                                 width: '100%',
                                                                 textAlign: 'center'
                                                             }}
-                                                            title="Revertir cobro y volver a estado Pendiente"
+                                                            title={chequeLocked ? 'Solo un Administrador o Dueño puede revertir cobros de días anteriores.' : 'Revertir cobro y volver a estado Pendiente'}
                                                         >
                                                             ↩️ Deshacer
                                                         </button>
@@ -1462,15 +1496,15 @@ export default function CobrosYPedidosPage() {
                                                     <button
                                                         className="payment-modal-list-btn"
                                                         onClick={() => handleRemoveCheque(c)}
-                                                        title={isCobrado ? "Anular cheque y revertir su cobro asociado" : undefined}
-                                                        disabled={isSubmitting}
+                                                        title={chequeLocked ? 'Solo un Administrador o Dueño puede anular cheques cobrados de días anteriores.' : (isCobrado ? 'Anular cheque y revertir su cobro asociado' : undefined)}
+                                                        disabled={isSubmitting || chequeLocked}
                                                         style={{
                                                             background: 'none',
-                                                            color: isSubmitting ? '#94a3b8' : '#dc3545',
-                                                            cursor: isSubmitting ? 'not-allowed' : 'pointer',
+                                                            color: (isSubmitting || chequeLocked) ? '#94a3b8' : '#dc3545',
+                                                            cursor: (isSubmitting || chequeLocked) ? 'not-allowed' : 'pointer',
                                                             margin: '0px',
                                                             borderRadius: '4px',
-                                                            border: `1px solid ${isSubmitting ? '#cbd5e1' : '#dc3545'}`,
+                                                            border: `1px solid ${(isSubmitting || chequeLocked) ? '#cbd5e1' : '#dc3545'}`,
                                                             padding: '0px 0px',
                                                             height: '24px',
                                                             lineHeight: '22px',
@@ -1522,12 +1556,13 @@ export default function CobrosYPedidosPage() {
                 />
             )}
 
-            <CancellationModal
+            <ReversalChoiceModal
                 isOpen={!!itemToCancel}
-                title={`Cancelar Pedido de ${itemToCancel?.cliente_nombre}`}
-                message={itemToCancel?.monto_pagado > 0
-                    ? "⚠️ ATENCIÓN DEVOLUCIÓN: Este pedido tiene pagos registrados. El stock reservado será devuelto al inventario y deberá reembolsar el dinero al cliente. Esta acción no se puede deshacer."
-                    : "⚠️ CANCELADO: El stock reservado será devuelto al inventario. Esta acción no se puede deshacer."}
+                title={`Cancelar Pedido de ${itemToCancel?.cliente_nombre || 'Cliente'}`}
+                clientName={itemToCancel?.cliente_nombre || 'Cliente'}
+                totalAmount={itemToCancel?.monto_total ?? 0}
+                liquidPaid={itemToCancel?.liquid_pagado ?? 0}
+                hasRegisteredClient={isRegisteredClientId(itemToCancel?.cliente_id)}
                 onConfirm={confirmCancelPedido}
                 onCancel={() => setItemToCancel(null)}
                 isSubmitting={isSubmitting}

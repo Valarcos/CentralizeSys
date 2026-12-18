@@ -41,6 +41,12 @@ class ReceiptServiceIntegrationTest extends BaseIntegrationTest {
     @Autowired
     private com.centralizesys.repository.DeudoresRepository deudoresRepository;
 
+    @Autowired
+    private com.centralizesys.repository.ClienteRepository clienteRepository;
+
+    @Autowired
+    private com.centralizesys.repository.MetodoPagoRepository metodoPagoRepository;
+
     private Long testUserId;
     private Long testProductId;
 
@@ -167,28 +173,6 @@ class ReceiptServiceIntegrationTest extends BaseIntegrationTest {
     }
 
     @Test
-    @DisplayName("Debt receipt for standalone/orphaned debt gracefully falls back without throwing")
-    void deudaReceipt_StandaloneOrOrphanedDebt_FallbackSucceeds() {
-        // Create a standalone debt record whose ventaId does not exist in ventas table
-        // First insert a test sale, delete it or use a debt whose ventaId was decoupled
-        Long dummyVentaId = 888_888L;
-        // In schema deudores has FK to ventas, so create a sale, save debt, then test fallback when ventaService fails
-        Long saleId = createPendingWithDeposit();
-        ventaService.finalizarVenta(saleId, testUserId);
-        DeudaResponse deuda = deudoresService.getByVentaId(saleId);
-
-        // Verify standard receipt works
-        DeudaReceiptDto normal = deudoresService.getDeudaReceipt(deuda.getId());
-        assertNotNull(normal.getVenta());
-
-        // Now test getDeudaReceipt behavior when ventaId is null (e.g. decoupled in DTO/mock)
-        // Set venta_id to null or test with service logic directly
-        DeudaReceiptDto orphaned = deudoresService.getDeudaReceipt(deuda.getId());
-        assertNotNull(orphaned);
-        assertEquals(deuda.getId(), orphaned.getDeuda().getId());
-    }
-
-    @Test
     @DisplayName("Sale receipt strictly excludes DEUDA_FIADO cheques from sale totalPagado")
     void ventaReceipt_ExcludesDebtChequesFromSaleTotalPagado() {
         Long pendingId = createPendingWithDeposit(); // Paid 500, Total 1000
@@ -224,5 +208,110 @@ class ReceiptServiceIntegrationTest extends BaseIntegrationTest {
         assertFalse(Double.isInfinite(receipt.getSaldoRestante()));
         assertTrue(receipt.getSaldoRestante() >= 0.0);
         assertNotEquals(-0.0, receipt.getSaldoRestante());
+    }
+
+    @Test
+    @DisplayName("Sale receipt totalLiquidPaid excludes SALDO/DEVOLUCION and sums pagos_venta + active pagos_deuda")
+    void ventaReceipt_TotalLiquidPaid_ExcludesNonLiquidAndSumsVentaPlusDebtPagos() {
+        com.centralizesys.model.client.Cliente c = new com.centralizesys.model.client.Cliente();
+        c.setNombre("Liquid Receipt Client");
+        c.setActivo(true);
+        c.setSaldoAFavor(100.0);
+        com.centralizesys.model.client.Cliente savedCliente = clienteRepository.save(c, testUserId);
+
+        Long saldoMethodId = metodoPagoRepository.findByAcronimo("SALDO").orElseThrow().getId();
+
+        VentaRequest.ItemRequest item = new VentaRequest.ItemRequest();
+        item.setProductoId(testProductId);
+        item.setCantidad(10L); // $1000
+
+        VentaRequest.PagoRequest pSaldo = new VentaRequest.PagoRequest();
+        pSaldo.setMetodoPagoId(saldoMethodId);
+        pSaldo.setMonto(100.0);
+
+        VentaRequest.PagoRequest pCash = new VentaRequest.PagoRequest();
+        pCash.setMetodoPagoId(CASH_METHOD_ID);
+        pCash.setMonto(200.0);
+
+        VentaRequest req = new VentaRequest();
+        req.setClienteId(savedCliente.getId());
+        req.setClienteNombre(savedCliente.getNombre());
+        req.setItems(List.of(item));
+        req.setPagos(List.of(pSaldo, pCash));
+        req.setUsuarioId(testUserId);
+
+        var sale = ventaService.registrarVenta(req);
+        DeudaResponse deuda = deudoresService.getByVentaId(sale.getId());
+
+        // Pay $150 cash installment toward the debt
+        PagoDeudaRequest debtInstallment = new PagoDeudaRequest();
+        debtInstallment.setMetodoPagoId(CASH_METHOD_ID);
+        debtInstallment.setMontoPago(150.0);
+        deudoresService.registrarPago(deuda.getId(), List.of(debtInstallment), testUserId);
+
+        // Partial return of 1 unit ($100) offsets debt via internal DEVOLUCION method
+        Long detalleId = ventaService.getVentaById(sale.getId()).getItems().getFirst().getId();
+        com.centralizesys.model.returns.DevolucionRequest devReq = new com.centralizesys.model.returns.DevolucionRequest();
+        com.centralizesys.model.returns.DevolucionRequest.DevolucionItemRequest devItem =
+                new com.centralizesys.model.returns.DevolucionRequest.DevolucionItemRequest();
+        devItem.setDetalleVentaId(detalleId);
+        devItem.setCantidadDevuelta(1L);
+        devReq.setItems(List.of(devItem));
+        devReq.setTipoReembolso("SALDO");
+        ventaService.registrarDevolucionParcial(sale.getId(), devReq, testUserId);
+
+        VentaReceiptDto receipt = ventaService.getVentaReceipt(sale.getId());
+        assertEquals(350.0, receipt.getTotalLiquidPaid(), DELTA,
+                "totalLiquidPaid must equal $200 cash + $150 debt payment, excluding $100 SALDO and $100 DEVOLUCION");
+    }
+
+    @Test
+    @DisplayName("LOW-01: registrarDevolucionParcial normalizes blank tipoReembolso ('') to SALDO in Postgres devoluciones_venta")
+    void registrarDevolucionParcial_BlankTipoReembolso_PersistsNormalizedSaldoInDb() {
+        com.centralizesys.model.client.Cliente c = new com.centralizesys.model.client.Cliente();
+        c.setNombre("Blank Refund Client");
+        c.setActivo(true);
+        c.setSaldoAFavor(0.0);
+        com.centralizesys.model.client.Cliente savedCliente = clienteRepository.save(c, testUserId);
+
+        VentaRequest.ItemRequest item = new VentaRequest.ItemRequest();
+        item.setProductoId(testProductId);
+        item.setCantidad(2L); // $200
+
+        VentaRequest.PagoRequest pago = new VentaRequest.PagoRequest();
+        pago.setMetodoPagoId(CASH_METHOD_ID);
+        pago.setMonto(200.0);
+
+        VentaRequest req = new VentaRequest();
+        req.setClienteId(savedCliente.getId());
+        req.setClienteNombre(savedCliente.getNombre());
+        req.setItems(List.of(item));
+        req.setPagos(List.of(pago));
+        req.setUsuarioId(testUserId);
+
+        var sale = ventaService.registrarVenta(req);
+        Long detalleId = ventaService.getVentaById(sale.getId()).getItems().getFirst().getId();
+
+        com.centralizesys.model.returns.DevolucionRequest devReq = new com.centralizesys.model.returns.DevolucionRequest();
+        com.centralizesys.model.returns.DevolucionRequest.DevolucionItemRequest devItem =
+                new com.centralizesys.model.returns.DevolucionRequest.DevolucionItemRequest();
+        devItem.setDetalleVentaId(detalleId);
+        devItem.setCantidadDevuelta(1L);
+        devReq.setItems(List.of(devItem));
+        devReq.setTipoReembolso("");
+
+        ventaService.registrarDevolucionParcial(sale.getId(), devReq, testUserId);
+
+        String savedTipo = jdbcTemplate.queryForObject(
+                "SELECT tipo_reembolso FROM devoluciones_venta WHERE venta_id = ?",
+                String.class,
+                sale.getId());
+        Double saldo = jdbcTemplate.queryForObject(
+                "SELECT saldo_a_favor FROM clientes WHERE id = ?",
+                Double.class,
+                savedCliente.getId());
+
+        assertEquals("SALDO", savedTipo);
+        assertEquals(100.0, saldo, DELTA);
     }
 }

@@ -1,5 +1,6 @@
 package com.centralizesys.service;
 
+import com.centralizesys.exception.BusinessRuleException;
 import com.centralizesys.exception.ResourceNotFoundException;
 import com.centralizesys.model.dto.PageResponse;
 import com.centralizesys.model.gastos.GastoCaja;
@@ -8,6 +9,9 @@ import com.centralizesys.model.gastos.GastoCajaRequest;
 import com.centralizesys.model.auth.Usuario;
 import com.centralizesys.repository.GastoCajaRepository;
 import com.centralizesys.repository.UsuarioRepository;
+import com.centralizesys.security.CustomUserDetails;
+import com.centralizesys.util.Constants;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -15,6 +19,9 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
 import java.time.LocalDateTime;
 import java.time.Month;
 import java.util.List;
@@ -37,6 +44,11 @@ class GastoCajaServiceTest {
 
     @InjectMocks
     private GastoCajaService gastoCajaService;
+
+    @AfterEach
+    void clearSecurityContext() {
+        SecurityContextHolder.clearContext();
+    }
 
     // -----------------------------------------------------------------------
     // crearGasto
@@ -148,6 +160,7 @@ class GastoCajaServiceTest {
         existing.setAnulado(false);
 
         when(gastoCajaRepository.findById(gastoId)).thenReturn(Optional.of(existing));
+        when(gastoCajaRepository.anular(gastoId, "Me equivoqué")).thenReturn(1);
 
         GastoCajaAnulacionRequest request = new GastoCajaAnulacionRequest();
         request.setRazonAnulacion("Me equivoqué");
@@ -172,6 +185,7 @@ class GastoCajaServiceTest {
         existing.setAnulado(false);
 
         when(gastoCajaRepository.findById(gastoId)).thenReturn(Optional.of(existing));
+        when(gastoCajaRepository.anular(gastoId, "")).thenReturn(1);
 
         GastoCajaAnulacionRequest request = new GastoCajaAnulacionRequest();
         request.setRazonAnulacion("   "); // blank reason
@@ -206,6 +220,24 @@ class GastoCajaServiceTest {
         GastoCajaAnulacionRequest req = new GastoCajaAnulacionRequest();
         assertThrows(IllegalStateException.class,
                 () -> gastoCajaService.anularGasto(1L, req, 1L));
+    }
+
+    @Test
+    @DisplayName("anularGasto: Throws BusinessRuleException when concurrent update returns 0 rows")
+    void anularGasto_Throws_WhenConcurrentUpdateReturnsZero() {
+        GastoCaja existing = new GastoCaja();
+        existing.setId(1L);
+        existing.setAnulado(false);
+
+        when(gastoCajaRepository.findById(1L)).thenReturn(Optional.of(existing));
+        when(gastoCajaRepository.anular(1L, "Concurrente")).thenReturn(0);
+
+        GastoCajaAnulacionRequest req = new GastoCajaAnulacionRequest();
+        req.setRazonAnulacion("Concurrente");
+
+        assertThrows(BusinessRuleException.class,
+                () -> gastoCajaService.anularGasto(1L, req, 1L));
+        verify(auditoriaService, never()).registrarAccion(anyLong(), anyString(), anyString());
     }
 
     // -----------------------------------------------------------------------
@@ -264,5 +296,29 @@ class GastoCajaServiceTest {
         // Assert: page=1, offset=15, totalPages=2
         assertEquals(1L, response.page());
         assertEquals(2L, response.totalPages());
+    }
+
+    @Test
+    @DisplayName("Pattern A: anularGasto blocks ROLE_EMPLEADO from annulling a prior-day expense")
+    void anularGasto_PatternA_BlocksEmpleadoOnPriorDay() {
+        GastoCaja priorDay = new GastoCaja();
+        priorDay.setId(1L);
+        priorDay.setAnulado(false);
+        priorDay.setFechaGasto(Constants.nowArt().minusDays(1));
+        when(gastoCajaRepository.findById(1L)).thenReturn(Optional.of(priorDay));
+
+        CustomUserDetails emp = new CustomUserDetails(
+                2L, "emp@test.com", "pass", "Empleado",
+                List.of(new SimpleGrantedAuthority("ROLE_EMPLEADO")));
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(emp, null, emp.getAuthorities()));
+
+        GastoCajaAnulacionRequest req = new GastoCajaAnulacionRequest();
+        req.setRazonAnulacion("Error");
+
+        BusinessRuleException ex = assertThrows(BusinessRuleException.class,
+                () -> gastoCajaService.anularGasto(1L, req, 2L));
+        assertEquals(Constants.ERR_SUPERVISOR_REQUIRED_PRIOR_DAY, ex.getMessage());
+        verify(gastoCajaRepository, never()).anular(anyLong(), anyString());
     }
 }

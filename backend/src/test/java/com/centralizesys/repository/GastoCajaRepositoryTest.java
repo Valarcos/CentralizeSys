@@ -2,6 +2,7 @@ package com.centralizesys.repository;
 
 import com.centralizesys.BaseIntegrationTest;
 import com.centralizesys.model.gastos.GastoCaja;
+import com.centralizesys.util.Constants;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -205,12 +206,47 @@ class GastoCajaRepositoryTest extends BaseIntegrationTest {
         Long id = gastoCajaRepository.save(gasto);
 
         // Act
-        gastoCajaRepository.anular(id, "Error de tipeo");
+        int firstRows = gastoCajaRepository.anular(id, "Error de tipeo");
+        int secondRows = gastoCajaRepository.anular(id, "Segundo intento");
 
         // Assert
+        assertThat(firstRows).isEqualTo(1);
+        assertThat(secondRows).isZero();
         GastoCaja updated = gastoCajaRepository.findById(id).orElseThrow();
         assertThat(updated)
                 .extracting(GastoCaja::getAnulado, GastoCaja::getRazonAnulacion)
                 .containsExactly(true, "Error de tipeo");
+        assertThat(updated.getFechaAnulacion()).isNotNull();
+        assertThat(updated.getFechaAnulacion().toLocalDate()).isEqualTo(Constants.todayArt());
+    }
+
+    @Test
+    @DisplayName("findAll & countAll - SARGable daily filter enforces half-open [00:00:00, nextDay 00:00:00) boundary")
+    void findAll_SargableDailyBoundary_Includes235959ExcludesNextMidnight() {
+        Long userId = createTestUser();
+
+        GastoCaja endOfDay = new GastoCaja();
+        endOfDay.setMonto(111.0);
+        endOfDay.setMotivo("LateNightART");
+        endOfDay.setPersonaInvolucrada("Test");
+        endOfDay.setFechaGasto(LocalDateTime.of(2026, Month.APRIL, 15, 23, 59, 59));
+        endOfDay.setFechaRegistro(Constants.nowArt());
+        endOfDay.setRegistradoPorUsuarioId(userId);
+        gastoCajaRepository.save(endOfDay);
+
+        GastoCaja nextMidnight = new GastoCaja();
+        nextMidnight.setMonto(222.0);
+        nextMidnight.setMotivo("NextDayMidnight");
+        nextMidnight.setPersonaInvolucrada("Test");
+        nextMidnight.setFechaGasto(LocalDateTime.of(2026, Month.APRIL, 16, 0, 0, 0));
+        nextMidnight.setFechaRegistro(Constants.nowArt());
+        nextMidnight.setRegistradoPorUsuarioId(userId);
+        gastoCajaRepository.save(nextMidnight);
+
+        List<GastoCaja> april15 = gastoCajaRepository.findAll(100L, 0L, 2026, 4, 15);
+        Long april15Count = gastoCajaRepository.countAll(2026, 4, 15);
+
+        assertThat(april15).extracting(GastoCaja::getMotivo).containsExactly("LateNightART");
+        assertThat(april15Count).isEqualTo(1L);
     }
 }

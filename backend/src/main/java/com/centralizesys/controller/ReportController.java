@@ -14,9 +14,9 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import com.centralizesys.security.SecurityUtils;
 import com.centralizesys.repository.UsuarioRepository;
 import com.centralizesys.model.auth.Usuario;
+import com.centralizesys.util.Constants;
 
 import java.time.LocalDate;
-import java.time.ZoneId;
 import java.util.Map;
 
 @RestController
@@ -42,7 +42,7 @@ public class ReportController {
 
         validateSecurityPin(securityPin);
 
-        LocalDate now = LocalDate.now(ZoneId.of("America/Argentina/Buenos_Aires"));
+        LocalDate now = Constants.todayArt();
         int y = year != null ? year : now.getYear();
         int m = month != null ? month : now.getMonthValue();
 
@@ -58,6 +58,7 @@ public class ReportController {
      * Returns both Commercial Revenue (accrual) and Cash Flow sections.
      * If no parameters are provided, defaults to the current month.
      */
+    // TODO(EPIC): VULN-04 — add @Validated year/month/day bounds on ReportController query params and align /ganancias with GananciaMesResponse DTO
     @PreAuthorize("hasAnyRole('ADMIN', 'OWNER')")
     @GetMapping("/estadisticas")
     public ResponseEntity<com.centralizesys.model.sales.ReportesEstadisticasDTO> getEstadisticas(
@@ -68,7 +69,7 @@ public class ReportController {
 
         validateSecurityPin(securityPin);
 
-        LocalDate now = LocalDate.now(ZoneId.of("America/Argentina/Buenos_Aires"));
+        LocalDate now = Constants.todayArt();
         Integer resolvedYear  = year  != null ? year  : now.getYear();
         Integer resolvedMonth = month; // null means "full year"
         Integer resolvedDay   = day;   // null means "full month"

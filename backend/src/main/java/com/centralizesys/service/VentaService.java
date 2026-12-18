@@ -17,6 +17,7 @@ import com.centralizesys.repository.VentaRepository;
 import com.centralizesys.repository.AlertaChequeRepository;
 import com.centralizesys.model.cheque.AlertaCheque;
 import com.centralizesys.model.cheque.AlertaChequeRequest;
+import com.centralizesys.security.SecurityUtils;
 import com.centralizesys.util.Constants;
 import lombok.Data;
 import org.springframework.stereotype.Service;
@@ -24,7 +25,6 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -42,15 +42,53 @@ public class VentaService {
     private final ClienteRepository clienteRepository;
     private final DevolucionesRepository devolucionesRepository;
 
-    private static final String ANULADA = "ANULADA";
-    private static final String PENDIENTE = "PENDIENTE";
-    private static final String ACTIVA = "ACTIVA";
+    private static final String ANULADA = Constants.ESTADO_ANULADA;
+    private static final String PENDIENTE = Constants.ESTADO_PENDIENTE;
+    private static final String ACTIVA = Constants.ESTADO_ACTIVA;
     private static final String MINORISTA = "MINORISTA";
     private static final String VENTA_PENDIENTE = "Venta Pendiente";
-    private static final double PAYMENT_COMPLETE_EPSILON = 0.001;
-    private static final String COBRADO = "COBRADO";
+    private static final Double PAYMENT_COMPLETE_EPSILON = Constants.PAYMENT_COMPLETE_EPSILON;
+    private static final String COBRADO = Constants.ESTADO_COBRADO;
     private static final String ALERTA_CHEQUE = "AlertaCheque";
-    private static final String SALDO_ACRONIMO = "SALDO";
+    private static final String SALDO_ACRONIMO = Constants.ACRONIMO_SALDO;
+    private static final String CANCELADA_PENDIENTE = Constants.ESTADO_CANCELADA_PENDIENTE;
+    private static final String DEVUELTA_TOTAL = Constants.ESTADO_DEVUELTA_TOTAL;
+    private static final String DEUDA_FIADO = Constants.TIPO_ORIGEN_DEUDA_FIADO;
+    private static final String ENTITY_VENTA = "Venta";
+    private static final String MSG_CHEQUE_ID_PREFIX = "Cheque ID ";
+    private static final String DEFAULT_CLIENT_NAME = "Consumidor Final";
+    private static final String MSG_SALDO_NOT_CONFIGURED = "Método SALDO no configurado.";
+    private static final String MSG_METODO_PAGO_NOT_FOUND = "Método de pago no encontrado.";
+
+    private record PendingPaymentDiff(
+            List<PagoVenta> activePagos,
+            java.util.Set<Long> pagoIdsToRemove,
+            List<AlertaCheque> activeCheques,
+            java.util.Set<Long> chequeIdsToRemove) {}
+
+    private record PendingPaymentUpdate(
+            Long pendingId,
+            Venta pendingSale,
+            Long resolvedClienteId,
+            Long usuarioId,
+            PendingPaymentDiff diff,
+            VentaRequest request) {}
+
+    private record CancellationTarget(
+            Long ventaId,
+            Long clienteId,
+            Double ventaSaldoGenerado,
+            Boolean isPendingDeposit) {}
+
+    private record CancellationPayments(
+            List<PagoVenta> pagosVentaActivos,
+            List<com.centralizesys.model.debt.PagoDeuda> pagosDeudaActivos) {}
+
+    private record CancellationReversalRequest(
+            CancellationTarget target,
+            CancellationPayments payments,
+            String tipoReembolso,
+            Long usuarioId) {}
 
     public VentaService(VentaRepository ventaRepository,
                         ProductRepository productRepository,
@@ -73,11 +111,11 @@ public class VentaService {
     }
 
     public PageResponse<Venta> getVentasPage(String startDate, String endDate, String searchParam, int page, int size) {
-        LocalDateTime end = (endDate == null || endDate.isBlank()) ? LocalDateTime.now(ZoneId.of("America/Argentina/Buenos_Aires")) : LocalDate.parse(endDate).atTime(23, 59, 59, 999999999);
+        LocalDateTime end = (endDate == null || endDate.isBlank()) ? Constants.nowArt() : LocalDate.parse(endDate).atTime(23, 59, 59, 999999999);
         LocalDateTime start = (startDate == null || startDate.isBlank()) ? end.minusDays(30).withHour(0).withMinute(0).withSecond(0).withNano(0) : LocalDate.parse(startDate).atStartOfDay();
 
         if (searchParam == null || searchParam.isBlank()) {
-            long daysDiff = java.time.temporal.ChronoUnit.DAYS.between(start.atZone(ZoneId.of("America/Argentina/Buenos_Aires")), end.atZone(ZoneId.of("America/Argentina/Buenos_Aires")));
+            long daysDiff = java.time.temporal.ChronoUnit.DAYS.between(start.atZone(Constants.ART_ZONE_ID), end.atZone(Constants.ART_ZONE_ID));
             if (daysDiff < 0) throw new BusinessRuleException("La fecha de inicio no puede ser posterior a la fecha de fin.");
             if (daysDiff > 60) throw new BusinessRuleException("El rango de fechas no puede exceder los 60 días.");
         }
@@ -93,10 +131,10 @@ public class VentaService {
 
     public PageResponse<Venta> getVentasPendientesPage(String startDate, String endDate, int page, int size) {
         size = Math.min(size, 100);
-        LocalDateTime end = (endDate == null || endDate.isBlank()) ? LocalDateTime.now(ZoneId.of("America/Argentina/Buenos_Aires")) : LocalDate.parse(endDate).atTime(23, 59, 59, 999999999);
+        LocalDateTime end = (endDate == null || endDate.isBlank()) ? Constants.nowArt() : LocalDate.parse(endDate).atTime(23, 59, 59, 999999999);
         LocalDateTime start = (startDate == null || startDate.isBlank()) ? end.minusDays(30).withHour(0).withMinute(0).withSecond(0).withNano(0) : LocalDate.parse(startDate).atStartOfDay();
 
-        long daysDiff = java.time.temporal.ChronoUnit.DAYS.between(start.atZone(ZoneId.of("America/Argentina/Buenos_Aires")), end.atZone(ZoneId.of("America/Argentina/Buenos_Aires")));
+        long daysDiff = java.time.temporal.ChronoUnit.DAYS.between(start.atZone(Constants.ART_ZONE_ID), end.atZone(Constants.ART_ZONE_ID));
         if (daysDiff < 0) throw new BusinessRuleException("La fecha de inicio no puede ser posterior a la fecha de fin.");
         if (daysDiff > 60) throw new BusinessRuleException("El rango de fechas no puede exceder los 60 días.");
 
@@ -113,7 +151,7 @@ public class VentaService {
     }
 
     public VentaResponse getVentaById(Long id) {
-        Venta venta = ventaRepository.findById(id).orElseThrow(() -> new ResourceNotFoundException("Venta", id));
+        Venta venta = ventaRepository.findById(id).orElseThrow(() -> new ResourceNotFoundException(ENTITY_VENTA, id));
         List<DetalleVenta> detalles = ventaRepository.findDetallesByVentaId(id);
 
         // Populate devoluciones para que el UI pueda calcular netRemaining
@@ -159,18 +197,32 @@ public class VentaService {
         double totalPagado = calculateReceiptTotalPagado(venta.getPagos(), cheques);
         double totalVenta = venta.getTotalVenta() != null ? venta.getTotalVenta() : 0.0;
 
+        Venta ventaEntity = ventaRepository.findById(id).orElse(null);
+        List<com.centralizesys.model.debt.PagoDeuda> activeDebtPagos = (deuda != null)
+                ? deudoresRepository.getPagosByDeudaId(deuda.getId()).stream()
+                        .filter(pd -> !Boolean.TRUE.equals(pd.getAnulado()))
+                        .toList()
+                : Collections.emptyList();
+        Double rawLiquidPaid = computeLiquidPaid(venta.getPagos(), activeDebtPagos, new java.util.HashMap<>());
+        double alreadyCreditedSaldo = (ventaEntity != null && !PENDIENTE.equals(venta.getEstado())
+                && ventaEntity.getSaldoGenerado() != null && ventaEntity.getSaldoGenerado() > 0.0)
+                ? ventaEntity.getSaldoGenerado()
+                : 0.0;
+        double totalLiquidPaid = Math.max(0.0, roundMoney(rawLiquidPaid - alreadyCreditedSaldo));
+
         return VentaReceiptDto.builder()
                 .venta(venta)
                 .items(venta.getItems())
                 .pagos(venta.getPagos())
                 .cheques(cheques)
                 .deuda(deuda)
-                .subtotalItems(venta.getItems() != null ? roundMoney(venta.getItems().stream().mapToDouble(d -> d.getSubtotal() != null ? d.getSubtotal() : 0.0).sum()) : 0.0)
+                .subtotalItems(computeItemsSubtotal(venta.getItems()))
                 .totalDescuentos(venta.getDescuentoGlobal())
                 .totalRecargos(venta.getRecargoGlobal())
                 .totalVenta(totalVenta)
                 .totalPagado(totalPagado)
                 .saldoRestante(roundMoney(Math.max(0.0, totalVenta - totalPagado)))
+                .totalLiquidPaid(totalLiquidPaid)
                 .build();
     }
 
@@ -181,6 +233,16 @@ public class VentaService {
                 .mapToDouble(AlertaCheque::getMonto)
                 .sum() : 0.0;
         return roundMoney(pagosTotal + chequesPendientes);
+    }
+
+    private Double computeItemsSubtotal(List<DetalleVenta> items) {
+        if (items == null) {
+            return 0.0;
+        }
+        double sum = items.stream()
+                .mapToDouble(d -> d.getSubtotal() != null ? d.getSubtotal() : 0.0)
+                .sum();
+        return roundMoney(sum);
     }
 
     private double roundMoney(double value) {
@@ -238,7 +300,7 @@ public class VentaService {
 
         return new VentaResponse(
                 txInfo.getVentaId(),
-                LocalDateTime.now(ZoneId.of("America/Argentina/Buenos_Aires")),
+                Constants.nowArt(),
                 request.getClienteNombre(),
                 request.getClienteId(),
                 vendedorNombre,
@@ -270,11 +332,11 @@ public class VentaService {
             throw new BusinessRuleException("El método de pago seleccionado no está activo.");
         }
 
-        if ("DEUDA_FIADO".equals(cheque.getTipoOrigen())) {
+        if (DEUDA_FIADO.equals(cheque.getTipoOrigen())) {
             com.centralizesys.model.debt.DeudaResponse deuda = deudoresRepository.findByVentaId(cheque.getVentaId())
                     .orElseThrow(() -> new BusinessRuleException("No se encontró la deuda asociada al cheque."));
 
-            if ("ANULADA".equals(deuda.getEstado())) {
+            if (ANULADA.equals(deuda.getEstado())) {
                 throw new BusinessRuleException("No se puede cobrar un cheque de una deuda anulada.");
             }
 
@@ -284,25 +346,28 @@ public class VentaService {
 
             Long pagoDeudaId = deudoresRepository.insertarPagoDeudaReturningId(
                     deuda.getId(), metodoPagoId, cheque.getMonto(),
-                    "Cobro de cheque ID " + chequeId, authenticatedUserId);
+                    "Cobro de cheque ID " + chequeId, authenticatedUserId, Boolean.TRUE);
 
             int rows = alertaChequeRepository.updateEstadoAndPagoDeudaIdAtomic(chequeId, COBRADO, pagoDeudaId, PENDIENTE);
             if (rows == 0) throw new BusinessRuleException("El cheque ya fue cobrado o anulado concurrentemente.");
 
             auditoriaService.registrarAccion(authenticatedUserId, "COBRO_CHEQUE_DEUDA",
-                    "Cheque ID " + chequeId + " cobrado por $" + cheque.getMonto() + " para deuda ID " + deuda.getId());
+                    MSG_CHEQUE_ID_PREFIX + chequeId + " cobrado por $" + cheque.getMonto() + " para deuda ID " + deuda.getId());
         } else {
             boolean isLocked = ventaRepository.lockVentaForPaymentProcessing(cheque.getVentaId());
             if (!isLocked) {
                 throw new BusinessRuleException(Constants.ERR_VENTA_CONCURRENT_MODIFICATION);
             }
 
-            Long pagoVentaId = ventaRepository.savePagoUnicoReturningId(cheque.getVentaId(), metodoPagoId, cheque.getMonto(), authenticatedUserId);
+            Boolean isSena = ventaRepository.findById(cheque.getVentaId())
+                    .map(v -> PENDIENTE.equals(v.getEstado()))
+                    .orElse(Boolean.FALSE);
+            Long pagoVentaId = ventaRepository.savePagoUnicoReturningId(cheque.getVentaId(), metodoPagoId, cheque.getMonto(), authenticatedUserId, isSena, Boolean.TRUE);
             int rows = alertaChequeRepository.updateEstadoAndPagoVentaIdAtomic(chequeId, COBRADO, pagoVentaId, PENDIENTE);
             if (rows == 0) throw new BusinessRuleException("El cheque ya fue cobrado o anulado concurrentemente.");
 
             auditoriaService.registrarAccion(authenticatedUserId, "COBRO_CHEQUE",
-                    "Cheque ID " + chequeId + " cobrado por $" + cheque.getMonto() + " (Pago ID: " + pagoVentaId + ")");
+                    MSG_CHEQUE_ID_PREFIX + chequeId + " cobrado por $" + cheque.getMonto() + " (Pago ID: " + pagoVentaId + ")");
         }
     }
 
@@ -319,10 +384,17 @@ public class VentaService {
             throw new BusinessRuleException("El cheque no está cobrado.");
         }
 
-        if ("DEUDA_FIADO".equals(cheque.getTipoOrigen())) {
+        assertParentVentaAndDebtActiveForCheque(cheque);
+
+        if (DEUDA_FIADO.equals(cheque.getTipoOrigen())) {
             if (cheque.getPagoDeudaId() == null) {
                 throw new BusinessRuleException("El cheque de deuda no tiene un pago asociado.");
             }
+
+            LocalDateTime cobroFecha = deudoresRepository.findPagoById(cheque.getPagoDeudaId())
+                    .map(com.centralizesys.model.debt.PagoDeuda::getFechaPago)
+                    .orElse(null);
+            assertPatternASameDayForEmpleado(cobroFecha);
 
             deudoresRepository.updatePagoAnulado(cheque.getPagoDeudaId());
 
@@ -335,10 +407,12 @@ public class VentaService {
                 throw new BusinessRuleException("El cheque no tiene un pago asociado.");
             }
 
-            boolean isLocked = ventaRepository.lockVentaForPaymentProcessing(cheque.getVentaId());
-            if (!isLocked) {
-                throw new BusinessRuleException(Constants.ERR_VENTA_CONCURRENT_MODIFICATION);
-            }
+            LocalDateTime cobroFecha = ventaRepository.findPagosActivosByVentaId(cheque.getVentaId()).stream()
+                    .filter(p -> cheque.getPagoVentaId().equals(p.getId()))
+                    .map(PagoVenta::getFechaPago)
+                    .findFirst()
+                    .orElse(null);
+            assertPatternASameDayForEmpleado(cobroFecha);
 
             ventaRepository.anularPagoVentaById(cheque.getPagoVentaId());
 
@@ -346,6 +420,33 @@ public class VentaService {
             if (rows == 0) throw new BusinessRuleException("El cheque fue modificado concurrentemente.");
 
             auditoriaService.registrarAccion(authenticatedUserId, "CANCELACION_COBRO_CHEQUE", "Cheque ID: " + chequeId);
+        }
+    }
+
+    private void assertParentVentaAndDebtActiveForCheque(AlertaCheque cheque) {
+        // TODO(EPIC): replace with EPIC lockAndReloadCheque + deudaId locking — preserve ANULADA standalone-debt & DEVUELTA_TOTAL guards so addDeudaAtomic/updatePagoAnulado cannot fire on voided debts
+        if (cheque.getVentaId() != null && !ventaRepository.lockVentaForPaymentProcessing(cheque.getVentaId())) {
+            Venta parent = ventaRepository.findById(cheque.getVentaId()).orElse(null);
+            if (parent != null && (ANULADA.equals(parent.getEstado())
+                    || CANCELADA_PENDIENTE.equals(parent.getEstado())
+                    || DEVUELTA_TOTAL.equals(parent.getEstado()))) {
+                throw new BusinessRuleException("No se puede revertir ni anular un cheque de una venta anulada o devuelta totalmente.");
+            }
+            throw new BusinessRuleException(Constants.ERR_VENTA_CONCURRENT_MODIFICATION);
+        }
+        if (DEUDA_FIADO.equals(cheque.getTipoOrigen()) && cheque.getVentaId() != null) {
+            deudoresRepository.findByVentaId(cheque.getVentaId()).ifPresent(deuda -> {
+                if (ANULADA.equals(deuda.getEstado())) {
+                    throw new BusinessRuleException("No se puede revertir ni anular un cheque de una deuda ya anulada.");
+                }
+            });
+        }
+    }
+
+    private void assertPatternASameDayForEmpleado(LocalDateTime recordDateTime) {
+        if (SecurityUtils.isCurrentUserEmpleado()
+                && (recordDateTime == null || recordDateTime.toLocalDate().isBefore(Constants.todayArt()))) {
+            throw new BusinessRuleException(Constants.ERR_SUPERVISOR_REQUIRED_PRIOR_DAY);
         }
     }
 
@@ -358,6 +459,8 @@ public class VentaService {
         if (ANULADA.equals(cheque.getEstado())) {
             throw new BusinessRuleException("El cheque ya se encuentra anulado.");
         }
+
+        assertParentVentaAndDebtActiveForCheque(cheque);
 
         // Si el cheque ya fue cobrado, deshacemos el pago antes de anularlo completamente
         if (COBRADO.equals(cheque.getEstado())) {
@@ -380,7 +483,7 @@ public class VentaService {
         if (rows == 0) throw new BusinessRuleException("El cheque fue modificado concurrentemente o no estaba pendiente.");
 
         auditoriaService.registrarAccion(authenticatedUserId, "ANULAR_CHEQUE",
-                "Cheque ID " + chequeId + " anulado de la venta (eliminación lógica).");
+                MSG_CHEQUE_ID_PREFIX + chequeId + " anulado de la venta (eliminación lógica).");
     }
 
     @Transactional
@@ -388,8 +491,8 @@ public class VentaService {
         validateRequest(request);
         resolveClientForSale(request, authenticatedUserId);
 
-        if ((request.getClienteId() == null || request.getClienteId().equals(999L)) &&
-                (request.getClienteNombre() == null || request.getClienteNombre().trim().isEmpty() || request.getClienteNombre().trim().equalsIgnoreCase("Consumidor Final"))) {
+        if ((request.getClienteId() == null || request.getClienteId().equals(Constants.CONSUMIDOR_FINAL_ID)) &&
+                (request.getClienteNombre() == null || request.getClienteNombre().trim().isEmpty() || request.getClienteNombre().trim().equalsIgnoreCase(DEFAULT_CLIENT_NAME))) {
             throw new BusinessRuleException("Regla de Negocio: Un pedido pendiente no puede ser anónimo. Debe asignarse a un cliente registrado.");
         }
         ProcessedSaleResult processedData = processItems(request.getItems(), request.getTipoVenta());
@@ -423,7 +526,7 @@ public class VentaService {
 
     private Long persistVentaPendienteBase(VentaRequest request, Double finalTotal, Double descuentoGlobal, Double recargoGlobal, Long authenticatedUserId) {
         Venta pendingSale = new Venta();
-        LocalDateTime now = LocalDateTime.now(ZoneId.of("America/Argentina/Buenos_Aires"));
+        LocalDateTime now = Constants.nowArt();
         pendingSale.setFecha(now);
         pendingSale.setFechaCreacion(now);
         pendingSale.setClienteNombre(request.getClienteNombre());
@@ -440,11 +543,11 @@ public class VentaService {
     private void processPagosPendientes(Long pendingId, VentaRequest request, Long authenticatedUserId) {
         if (request.getPagos() == null || request.getPagos().isEmpty()) return;
         MetodoPago saldoMethod = metodoPagoRepository.findByAcronimo(SALDO_ACRONIMO)
-                .orElseThrow(() -> new BusinessRuleException("Método SALDO no configurado."));
+                .orElseThrow(() -> new BusinessRuleException(MSG_SALDO_NOT_CONFIGURED));
         Long saldoId = saldoMethod.getId();
         for (VentaRequest.PagoRequest pvr : request.getPagos()) {
             MetodoPago metodo = metodoPagoRepository.findById(pvr.getMetodoPagoId())
-                    .orElseThrow(() -> new BusinessRuleException("Método de pago no encontrado."));
+                    .orElseThrow(() -> new BusinessRuleException(MSG_METODO_PAGO_NOT_FOUND));
             if (!metodo.isActivo()) throw new BusinessRuleException("El método de pago seleccionado se encuentra inactivo.");
 
             if (saldoId != null && saldoId.equals(pvr.getMetodoPagoId())) {
@@ -452,7 +555,7 @@ public class VentaService {
                 int rows = clienteRepository.deductSaldo(request.getClienteId(), pvr.getMonto());
                 if (rows == 0) throw new BusinessRuleException("Saldo a favor insuficiente para el cliente.");
             }
-            ventaRepository.savePagoUnico(pendingId, pvr.getMetodoPagoId(), pvr.getMonto(), authenticatedUserId);
+            ventaRepository.savePagoUnico(pendingId, pvr.getMetodoPagoId(), pvr.getMonto(), authenticatedUserId, Boolean.TRUE);
         }
     }
 
@@ -496,7 +599,7 @@ public class VentaService {
 
     private void processPagoPendienteRecords(Long id, List<PagoDeudaRequest> pagos, Venta pendingSale, Long usuarioId) {
         MetodoPago saldoMethod = metodoPagoRepository.findByAcronimo(SALDO_ACRONIMO)
-                .orElseThrow(() -> new BusinessRuleException("Método SALDO no configurado."));
+                .orElseThrow(() -> new BusinessRuleException(MSG_SALDO_NOT_CONFIGURED));
         Long saldoId = saldoMethod.getId();
         for (PagoDeudaRequest pago : pagos) {
             if (pago.getMontoPago() != null && pago.getMontoPago() > 0) {
@@ -507,7 +610,7 @@ public class VentaService {
 
     private void processSinglePagoPendienteRecord(Long id, PagoDeudaRequest pago, Venta pendingSale, Long saldoId, Long usuarioId) {
         MetodoPago metodo = metodoPagoRepository.findById(pago.getMetodoPagoId())
-                .orElseThrow(() -> new BusinessRuleException("Método de pago no encontrado."));
+                .orElseThrow(() -> new BusinessRuleException(MSG_METODO_PAGO_NOT_FOUND));
         if (!metodo.isActivo()) {
             throw new BusinessRuleException("El método de pago '" + metodo.getDescripcion() + "' se encuentra desactivado.");
         }
@@ -521,7 +624,7 @@ public class VentaService {
                 int rows = clienteRepository.deductSaldo(pendingSale.getClienteId(), pago.getMontoPago());
                 if (rows == 0) throw new BusinessRuleException("Saldo a favor insuficiente para el cliente.");
             }
-            ventaRepository.savePagoUnico(id, pago.getMetodoPagoId(), pago.getMontoPago(), usuarioId);
+            ventaRepository.savePagoUnico(id, pago.getMetodoPagoId(), pago.getMontoPago(), usuarioId, Boolean.TRUE);
         }
     }
 
@@ -597,9 +700,15 @@ public class VentaService {
 
         List<String> stockAlerts = reconcilePendingStockDelta(oldProductQuantities, detalles);
 
-        applyPendingPaymentAndChequeChanges(id, pendingSale, resolvedClienteId, usuarioId, activePagos, pagoIdsToRemove, activeCheques, chequeIdsToRemove, request);
+        PendingPaymentDiff paymentDiff = new PendingPaymentDiff(activePagos, pagoIdsToRemove, activeCheques, chequeIdsToRemove);
+        applyPendingPaymentAndChequeChanges(new PendingPaymentUpdate(id, pendingSale, resolvedClienteId, usuarioId, paymentDiff, request));
 
-        ventaRepository.updatePendingSaleHeader(id, finalTotal, descuentoGlobal, recargoGlobal, saldoGenerado, resolvedClienteId, resolvedClienteNombre, tipoVenta.name());
+        ventaRepository.updatePendingSaleHeader(
+                id,
+                new VentaRepository.PendingSaleTotals(finalTotal, descuentoGlobal, recargoGlobal, saldoGenerado),
+                resolvedClienteId,
+                resolvedClienteNombre,
+                tipoVenta.name());
 
         auditoriaService.registrarAccion(usuarioId, "MODIFICAR_CARRITO_PENDIENTE", "Pedido ID: " + id + ". Nuevo Total: $" + finalTotal);
         List<PagoVenta> pagosActivos = ventaRepository.findPagosActivosByVentaId(id);
@@ -642,9 +751,9 @@ public class VentaService {
         // Explicit client change (runs strictly after the row lock + version guard)
         resolveClientForSale(request, usuarioId);
 
-        boolean anonymousId = request.getClienteId() == null || request.getClienteId().equals(999L);
+        boolean anonymousId = request.getClienteId() == null || request.getClienteId().equals(Constants.CONSUMIDOR_FINAL_ID);
         boolean anonymousName = request.getClienteNombre() == null || request.getClienteNombre().trim().isEmpty()
-                || request.getClienteNombre().trim().equalsIgnoreCase("Consumidor Final");
+                || request.getClienteNombre().trim().equalsIgnoreCase(DEFAULT_CLIENT_NAME);
         if (anonymousId && anonymousName) {
             throw new BusinessRuleException("Regla de Negocio: Un pedido pendiente no puede ser anónimo. Debe asignarse a un cliente registrado.");
         }
@@ -688,31 +797,50 @@ public class VentaService {
         Long cachedSystemFallbackLocationId = null;
 
         for (Long productoId : allProductIds) {
-            Long oldQty = oldProductQuantities != null ? oldProductQuantities.getOrDefault(productoId, 0L) : 0L;
+            Long oldQty = getQuantityOrDefault(oldProductQuantities, productoId);
             Long newQty = newProductQuantities.getOrDefault(productoId, 0L);
             Long delta = Long.valueOf(newQty - oldQty);
 
             if (delta > 0L) {
-                String alerta = deductStockFromInventory(
-                        productoId,
-                        productDescriptions.getOrDefault(productoId, "Producto " + productoId),
-                        delta);
-                if (alerta != null) stockAlerts.add(alerta);
+                addPositiveStockDeltaAlert(productoId, productDescriptions, delta, stockAlerts);
             } else if (delta < 0L) {
-                List<StockLocation> locations = stockRepository.findByProductId(productoId);
-                Long targetLocId;
-                if (!locations.isEmpty()) {
-                    targetLocId = locations.getFirst().getUbicacionId();
-                } else {
-                    if (cachedSystemFallbackLocationId == null) {
-                        cachedSystemFallbackLocationId = fetchFirstSystemLocationId();
-                    }
-                    targetLocId = cachedSystemFallbackLocationId;
-                }
-                stockRepository.addStock(productoId, targetLocId, Long.valueOf(Math.abs(delta)));
+                cachedSystemFallbackLocationId = restoreNegativeStockDelta(productoId, delta, cachedSystemFallbackLocationId);
             }
         }
         return stockAlerts;
+    }
+
+    private Long getQuantityOrDefault(java.util.Map<Long, Long> quantities, Long productoId) {
+        return quantities != null ? quantities.getOrDefault(productoId, 0L) : 0L;
+    }
+
+    private void addPositiveStockDeltaAlert(
+            Long productoId,
+            java.util.Map<Long, String> productDescriptions,
+            Long delta,
+            List<String> stockAlerts) {
+        String alerta = deductStockFromInventory(
+                productoId,
+                productDescriptions.getOrDefault(productoId, "Producto " + productoId),
+                delta);
+        if (alerta != null) {
+            stockAlerts.add(alerta);
+        }
+    }
+
+    private Long restoreNegativeStockDelta(Long productoId, Long delta, Long cachedSystemFallbackLocationId) {
+        List<StockLocation> locations = stockRepository.findByProductId(productoId);
+        Long targetLocId;
+        if (!locations.isEmpty()) {
+            targetLocId = locations.getFirst().getUbicacionId();
+        } else {
+            if (cachedSystemFallbackLocationId == null) {
+                cachedSystemFallbackLocationId = fetchFirstSystemLocationId();
+            }
+            targetLocId = cachedSystemFallbackLocationId;
+        }
+        stockRepository.addStock(productoId, targetLocId, Long.valueOf(Math.abs(delta)));
+        return cachedSystemFallbackLocationId;
     }
 
     private Long fetchFirstSystemLocationId() {
@@ -788,44 +916,60 @@ public class VentaService {
         return Double.valueOf(Math.round((keptPagos + newPagos + keptCheques + newCheques) * 100.0) / 100.0);
     }
 
-    private void applyPendingPaymentAndChequeChanges(
-            Long id, Venta pendingSale, Long resolvedClienteId, Long usuarioId,
-            List<PagoVenta> activePagos, java.util.Set<Long> pagoIdsToRemove,
-            List<AlertaCheque> activeCheques, java.util.Set<Long> chequeIdsToRemove,
-            VentaRequest request) {
+    private void applyPendingPaymentAndChequeChanges(PendingPaymentUpdate update) {
+        annulRemovedPendingPayments(update.pendingSale(), update.diff().activePagos(), update.diff().pagoIdsToRemove());
+        annulRemovedPendingCheques(update.diff().activeCheques(), update.diff().chequeIdsToRemove());
+        persistNewPendingPagos(update);
+        persistNewPendingCheques(update.pendingId(), update.request().getCheques());
+    }
+
+    private void annulRemovedPendingPayments(Venta pendingSale, List<PagoVenta> activePagos, java.util.Set<Long> pagoIdsToRemove) {
         for (PagoVenta p : activePagos) {
-            if (pagoIdsToRemove.contains(p.getId())) {
-                metodoPagoRepository.findById(p.getMetodoPagoId())
-                        .filter(mp -> SALDO_ACRONIMO.equals(mp.getAcronimo()))
-                        .ifPresent(mp -> {
-                            if (pendingSale.getClienteId() != null) {
-                                clienteRepository.addSaldo(pendingSale.getClienteId(), Math.abs(toSafeAmount(p.getMonto())));
-                            }
-                        });
-                ventaRepository.updatePagoAnulado(p.getId());
+            if (!pagoIdsToRemove.contains(p.getId())) {
+                continue;
             }
+            assertPatternASameDayForEmpleado(p.getFechaPago());
+            metodoPagoRepository.findById(p.getMetodoPagoId())
+                    .filter(mp -> SALDO_ACRONIMO.equals(mp.getAcronimo()))
+                    .ifPresent(mp -> refundSaldoIfRegisteredClient(pendingSale.getClienteId(), Math.abs(toSafeAmount(p.getMonto()))));
+            ventaRepository.updatePagoAnulado(p.getId());
         }
+    }
+
+    private void annulRemovedPendingCheques(List<AlertaCheque> activeCheques, java.util.Set<Long> chequeIdsToRemove) {
         for (AlertaCheque c : activeCheques) {
             if (chequeIdsToRemove.contains(c.getId())) {
                 alertaChequeRepository.updateEstadoAtomic(c.getId(), ANULADA, PENDIENTE);
             }
         }
-        if (request.getPagos() != null) {
-            List<VentaRequest.PagoRequest> newPagos = request.getPagos().stream().filter(p -> p.getId() == null).toList();
-            if (!newPagos.isEmpty()) {
-                VentaRequest dummyReq = new VentaRequest();
-                dummyReq.setClienteId(resolvedClienteId);
-                dummyReq.setPagos(newPagos);
-                processPagosPendientes(id, dummyReq, usuarioId);
-            }
+    }
+
+    private void persistNewPendingPagos(PendingPaymentUpdate update) {
+        if (update.request().getPagos() == null) {
+            return;
         }
-        if (request.getCheques() != null) {
-            List<AlertaChequeRequest> newCheques = request.getCheques().stream().filter(c -> c.getId() == null).toList();
-            if (!newCheques.isEmpty()) {
-                VentaRequest dummyReq = new VentaRequest();
-                dummyReq.setCheques(newCheques);
-                processChequesPendientes(id, dummyReq);
-            }
+        List<VentaRequest.PagoRequest> newPagos = update.request().getPagos().stream()
+                .filter(p -> p.getId() == null)
+                .toList();
+        if (!newPagos.isEmpty()) {
+            VentaRequest dummyReq = new VentaRequest();
+            dummyReq.setClienteId(update.resolvedClienteId());
+            dummyReq.setPagos(newPagos);
+            processPagosPendientes(update.pendingId(), dummyReq, update.usuarioId());
+        }
+    }
+
+    private void persistNewPendingCheques(Long pendingId, List<AlertaChequeRequest> cheques) {
+        if (cheques == null) {
+            return;
+        }
+        List<AlertaChequeRequest> newCheques = cheques.stream()
+                .filter(c -> c.getId() == null)
+                .toList();
+        if (!newCheques.isEmpty()) {
+            VentaRequest dummyReq = new VentaRequest();
+            dummyReq.setCheques(newCheques);
+            processChequesPendientes(pendingId, dummyReq);
         }
     }
 
@@ -847,6 +991,8 @@ public class VentaService {
             throw new BusinessRuleException(Constants.ERR_CANNOT_DELETE_CASHED_CHEQUE_PAYMENT);
         });
 
+        assertPatternASameDayForEmpleado(pago.getFechaPago());
+
         // SALDO annulment safety: restore the client's credit balance if the payment
         // was made using the 'Saldo a Favor' method, to prevent permanent fund loss.
         metodoPagoRepository.findById(pago.getMetodoPagoId())
@@ -865,40 +1011,48 @@ public class VentaService {
 
     @Transactional
     public void cancelarPendiente(Long id, Long authenticatedUserId) {
+        // Preserves 2-arg caller signature (e.g., PendingCartCleanupTask:49 — currently short-circuited; TODO(EPIC): decide automated refund/credit policy before re-enabling)
+        executeCancelarPendiente(id, null, authenticatedUserId);
+    }
+
+    @Transactional
+    public void cancelarPendiente(Long id, String tipoReembolso, Long authenticatedUserId) {
+        executeCancelarPendiente(id, tipoReembolso, authenticatedUserId);
+    }
+
+    private void executeCancelarPendiente(Long id, String tipoReembolso, Long authenticatedUserId) {
         boolean isLocked = ventaRepository.lockVentaForUpdate(id, PENDIENTE);
         if (!isLocked) throw new BusinessRuleException("El pedido no se encuentra pendiente o fue modificado concurrentemente.");
 
         Venta pendingSale = ventaRepository.findById(id).orElseThrow(() -> new ResourceNotFoundException(VENTA_PENDIENTE, id));
         if (!PENDIENTE.equals(pendingSale.getEstado())) throw new BusinessRuleException("Solo se pueden cancelar pedidos en estado PENDIENTE.");
 
-        // Restore Saldo a Favor for any active payments (Vector 10)
         List<PagoVenta> pagosActivos = ventaRepository.findPagosActivosByVentaId(id);
-        for (PagoVenta pago : pagosActivos) {
-            metodoPagoRepository.findById(pago.getMetodoPagoId())
-                    .filter(mp -> SALDO_ACRONIMO.equals(mp.getAcronimo()))
-                    .ifPresent(mp -> {
-                        if (pendingSale.getClienteId() != null) {
-                            clienteRepository.addSaldo(pendingSale.getClienteId(), pago.getMonto());
-                        }
-                    });
-            ventaRepository.updatePagoAnulado(pago.getId());
+        List<AlertaCheque> activeCheques = alertaChequeRepository.findByVentaId(id).stream()
+                .filter(c -> !ANULADA.equals(c.getEstado())).toList();
+
+        if ((!pagosActivos.isEmpty() || !activeCheques.isEmpty())
+                && SecurityUtils.isCurrentUserEmpleado()) {
+            throw new BusinessRuleException(Constants.ERR_SUPERVISOR_REQUIRED_PAID_CANCEL);
         }
 
-        // Cancel Zombie Cheques (Vector 16)
+        CancellationReversalRequest reversalReq = new CancellationReversalRequest(
+                new CancellationTarget(id, pendingSale.getClienteId(), 0.0, Boolean.TRUE),
+                new CancellationPayments(pagosActivos, Collections.emptyList()),
+                tipoReembolso,
+                authenticatedUserId);
+        String resolvedTipo = resolveAndApplyCancellationReversal(reversalReq);
+
         alertaChequeRepository.cancelarChequesPendientesByVentaId(id);
 
-        int rowsAffected = ventaRepository.updateEstadoAtomic(id, "CANCELADA_PENDIENTE", PENDIENTE);
+        int rowsAffected = ventaRepository.updateEstadoWithAnulacionAtomic(
+                id, CANCELADA_PENDIENTE, PENDIENTE, Constants.nowArt(), resolvedTipo);
         if (rowsAffected == 0) throw new BusinessRuleException("El pedido fue modificado concurrentemente.");
-        List<DetalleVenta> detalles = ventaRepository.findDetallesByVentaId(id);
-        if (!detalles.isEmpty()) {
-            List<com.centralizesys.model.product.Location> allLocations = stockRepository.findAllLocations();
-            if (allLocations.isEmpty()) throw new BusinessRuleException("No hay ubicaciones para retornar el stock reservado.");
-            Long primaryLocId = allLocations.getFirst().getId();
-            for (DetalleVenta d : detalles) {
-                stockRepository.addStock(d.getProductoId(), primaryLocId, d.getCantidad());
-            }
-        }
-        auditoriaService.registrarAccion(authenticatedUserId, "CANCELAR_PENDIENTE", "Pedido ID " + id + " cancelado.");
+
+        restoreReservedStockForSale(id);
+        // TODO(EPIC): Merge Defect 2.3 COBRADO cheque cleanup / REEMBOLSO_PEDIDO & migrate audit to recordAuditInCurrentTransaction
+        auditoriaService.registrarAccion(authenticatedUserId, "CANCELAR_PENDIENTE",
+                "Pedido ID " + id + " cancelado (" + resolvedTipo + ").");
     }
 
     @Transactional
@@ -923,7 +1077,7 @@ public class VentaService {
             clienteRepository.addSaldo(pendingSale.getClienteId(), saldoGenerado);
         }
 
-        LocalDateTime nuevaFecha = LocalDateTime.now(ZoneId.of("America/Argentina/Buenos_Aires"));
+        LocalDateTime nuevaFecha = Constants.nowArt();
         int rowsAffected = ventaRepository.updateFechaAndEstadoAtomic(id, nuevaFecha, ACTIVA, PENDIENTE);
         if (rowsAffected == 0) {
             throw new BusinessRuleException("El pedido ya fue finalizado o cancelado concurrentemente.");
@@ -1004,33 +1158,43 @@ public class VentaService {
 
         // VULNERABILITY FIX: Strict boundary enforcement to prevent negative payment injections
         // that could fraudulently create 'Saldo a Favor' or bypass payment rules.
-        if (request.getPagos() != null) {
-            for (VentaRequest.PagoRequest p : request.getPagos()) {
-                if (p.getMonto() != null && p.getMonto() <= 0) {
-                    throw new BusinessRuleException("Un pago no puede tener monto negativo o cero.");
-                }
-            }
-        }
-        if (request.getCheques() != null) {
-            for (com.centralizesys.model.cheque.AlertaChequeRequest c : request.getCheques()) {
-                if (c.getMonto() != null && c.getMonto() <= 0) {
-                    throw new BusinessRuleException("Un cheque no puede tener monto negativo o cero.");
-                }
-            }
-        }
+        validatePositivePagos(request.getPagos());
+        validatePositiveCheques(request.getCheques());
         if (request.getSaldoGenerado() != null && request.getSaldoGenerado() < 0) {
             throw new BusinessRuleException("El saldo a favor generado no puede ser negativo.");
         }
     }
 
+    private void validatePositivePagos(List<VentaRequest.PagoRequest> pagos) {
+        if (pagos == null) {
+            return;
+        }
+        for (VentaRequest.PagoRequest p : pagos) {
+            if (p.getMonto() != null && p.getMonto() <= 0) {
+                throw new BusinessRuleException("Un pago no puede tener monto negativo o cero.");
+            }
+        }
+    }
+
+    private void validatePositiveCheques(List<AlertaChequeRequest> cheques) {
+        if (cheques == null) {
+            return;
+        }
+        for (AlertaChequeRequest c : cheques) {
+            if (c.getMonto() != null && c.getMonto() <= 0) {
+                throw new BusinessRuleException("Un cheque no puede tener monto negativo o cero.");
+            }
+        }
+    }
+
     private void resolveClientForSale(VentaRequest request, Long usuarioId) {
-        if (request.getClienteId() != null && request.getClienteId() != 999L) {
+        if (request.getClienteId() != null && !Constants.CONSUMIDOR_FINAL_ID.equals(request.getClienteId())) {
             com.centralizesys.model.client.Cliente client = clienteRepository.findById(request.getClienteId())
                     .orElseThrow(() -> new BusinessRuleException("El cliente proporcionado no existe."));
             if (!Boolean.TRUE.equals(client.getActivo())) {
                 throw new BusinessRuleException("El cliente seleccionado está inactivo o ha sido eliminado.");
             }
-        } else if (request.getClienteId() == null && request.getClienteNombre() != null && !request.getClienteNombre().trim().isEmpty() && !request.getClienteNombre().equalsIgnoreCase("Consumidor Final")) {
+        } else if (request.getClienteId() == null && request.getClienteNombre() != null && !request.getClienteNombre().trim().isEmpty() && !request.getClienteNombre().equalsIgnoreCase(DEFAULT_CLIENT_NAME)) {
             String nombre = request.getClienteNombre().trim();
             java.util.Optional<com.centralizesys.model.client.ClienteResponse> optCliente = clienteRepository.findByNombre(nombre);
             if (optCliente.isPresent()) {
@@ -1041,7 +1205,7 @@ public class VentaService {
                 nuevoCliente.setActivo(true);
                 nuevoCliente.setSaldoAFavor(0.0);
                 com.centralizesys.model.client.Cliente guardado = clienteRepository.save(nuevoCliente, usuarioId);
-                request.setClienteId(guardado != null ? guardado.getId() : 999L);
+                request.setClienteId(guardado != null ? guardado.getId() : Constants.CONSUMIDOR_FINAL_ID);
             }
         }
     }
@@ -1205,7 +1369,7 @@ public class VentaService {
 
     private Long persistVentaBase(VentaRequest request, ProcessedSaleResult processedData, Double saldoGenerado) {
         Venta venta = new Venta();
-        LocalDateTime now = LocalDateTime.now(ZoneId.of("America/Argentina/Buenos_Aires"));
+        LocalDateTime now = Constants.nowArt();
         venta.setFecha(now);
         venta.setFechaCreacion(now);
         venta.setClienteNombre(request.getClienteNombre());
@@ -1233,12 +1397,12 @@ public class VentaService {
             return Collections.emptyList();
         }
         MetodoPago saldoMethod = metodoPagoRepository.findByAcronimo(SALDO_ACRONIMO)
-                .orElseThrow(() -> new BusinessRuleException("Método SALDO no configurado."));
+                .orElseThrow(() -> new BusinessRuleException(MSG_SALDO_NOT_CONFIGURED));
         Long saldoId = saldoMethod.getId();
         List<PagoVenta> pagosEntities = new ArrayList<>();
         for (VentaRequest.PagoRequest p : pagos) {
             MetodoPago metodo = metodoPagoRepository.findById(p.getMetodoPagoId())
-                    .orElseThrow(() -> new BusinessRuleException("Método de pago no encontrado."));
+                    .orElseThrow(() -> new BusinessRuleException(MSG_METODO_PAGO_NOT_FOUND));
             if (!metodo.isActivo()) throw new BusinessRuleException("El método de pago seleccionado se encuentra inactivo.");
 
             if (saldoId != null && saldoId.equals(p.getMetodoPagoId())) {
@@ -1305,45 +1469,192 @@ public class VentaService {
 
     @Transactional
     public void anularVentaHistorica(Long ventaId) {
-        Venta venta = ventaRepository.findById(ventaId).orElseThrow(() -> new ResourceNotFoundException("Venta", ventaId));
-        if (ANULADA.equals(venta.getEstado())) throw new BusinessRuleException("La venta ya se encuentra anulada.");
-        if (!ACTIVA.equals(venta.getEstado())) throw new BusinessRuleException("Solo se pueden anular ventas con estado ACTIVA.");
+        executeAnularVentaHistorica(ventaId, null, SecurityUtils.getAuthenticatedUserId());
+    }
 
-        int rowsAffected = ventaRepository.updateEstadoAtomic(ventaId, ANULADA, ACTIVA);
+    @Transactional
+    public void anularVentaHistorica(Long ventaId, String tipoReembolso, Long authenticatedUserId) {
+        executeAnularVentaHistorica(ventaId, tipoReembolso, authenticatedUserId);
+    }
+
+    private void executeAnularVentaHistorica(Long ventaId, String tipoReembolso, Long authenticatedUserId) {
+        // Check initial existence/state cleanly, then acquire FOR UPDATE lock before any read-for-write or mutation
+        boolean isLocked = ventaRepository.lockVentaForUpdate(ventaId, ACTIVA);
+        if (!isLocked) {
+            Venta existing = ventaRepository.findById(ventaId).orElseThrow(() -> new ResourceNotFoundException(ENTITY_VENTA, ventaId));
+            if (ANULADA.equals(existing.getEstado())) throw new BusinessRuleException("La venta ya se encuentra anulada.");
+            throw new BusinessRuleException("Solo se pueden anular ventas con estado ACTIVA.");
+        }
+
+        Venta venta = ventaRepository.findById(ventaId).orElseThrow(() -> new ResourceNotFoundException(ENTITY_VENTA, ventaId));
+        if (!ACTIVA.equals(venta.getEstado())) throw new BusinessRuleException("Solo se pueden anular ventas con estado ACTIVA.");
+        assertPatternASameDayForEmpleado(venta.getFecha());
+
+        List<PagoVenta> pagosActivos = ventaRepository.findPagosActivosByVentaId(ventaId);
+        var deudaOpt = deudoresRepository.findByVentaId(ventaId);
+        List<com.centralizesys.model.debt.PagoDeuda> debtPagosActivos = deudaOpt
+                .map(d -> deudoresRepository.getPagosByDeudaId(d.getId()).stream()
+                        .filter(pd -> !Boolean.TRUE.equals(pd.getAnulado())).toList())
+                .orElse(Collections.emptyList());
+
+        CancellationReversalRequest reversalReq = new CancellationReversalRequest(
+                new CancellationTarget(ventaId, venta.getClienteId(), venta.getSaldoGenerado(), Boolean.FALSE),
+                new CancellationPayments(pagosActivos, debtPagosActivos),
+                tipoReembolso,
+                authenticatedUserId);
+        String resolvedTipo = resolveAndApplyCancellationReversal(reversalReq);
+
+        int rowsAffected = ventaRepository.updateEstadoWithAnulacionAtomic(
+                ventaId, ANULADA, ACTIVA, Constants.nowArt(), resolvedTipo);
         if (rowsAffected == 0) throw new BusinessRuleException("La venta está siendo anulada por otro proceso o ya no se encuentra activa.");
 
+        restoreUnreturnedStockForActiveSale(ventaId);
+        deudaOpt.ifPresent(deuda -> deudoresRepository.anularDeudaWithTimestamp(deuda.getId(), Constants.nowArt()));
+        alertaChequeRepository.cancelarChequesPendientesByVentaId(ventaId);
+
+        auditoriaService.registrarAccion(authenticatedUserId, "ANULAR_VENTA",
+                "Se anuló la venta ID " + ventaId + " (" + resolvedTipo + ") y se retornó el stock.");
+    }
+
+    private boolean isNonLiquidMethod(String acronimo) {
+        return acronimo != null && Constants.NON_LIQUID_ACRONYMS.contains(acronimo.toUpperCase(java.util.Locale.ROOT));
+    }
+
+    private String resolveAndApplyCancellationReversal(CancellationReversalRequest request) {
+        java.util.Map<Long, String> acronimoByMethodId = new java.util.HashMap<>();
+        Long clienteId = request.target().clienteId();
+
+        double liquidPaid = reverseSalePaymentsAndSumLiquid(clienteId, request.payments().pagosVentaActivos(), acronimoByMethodId)
+                + reverseDebtPaymentsAndSumLiquid(clienteId, request.payments().pagosDeudaActivos(), acronimoByMethodId);
+
+        // Risk 3 Guard: Active sales with saldoGenerado > 0 already credited that surplus to client's wallet at closing.
+        // Cap cash/credit refund to the non-wallet portion so client cannot keep saldoGenerado + receive 100% cash back.
+        // TODO(EPIC): integrate EPIC drainAndReturnDebt & processChargebackDebt when wallet overpayment merges.
+        double alreadyCreditedSaldo = (!Boolean.TRUE.equals(request.target().isPendingDeposit())
+                && request.target().ventaSaldoGenerado() != null
+                && request.target().ventaSaldoGenerado() > 0.0)
+                ? request.target().ventaSaldoGenerado()
+                : 0.0;
+        Double netLiquidPaid = Double.valueOf(Math.max(0.0, Math.round((liquidPaid - alreadyCreditedSaldo) * 100.0) / 100.0));
+        if (netLiquidPaid <= PAYMENT_COMPLETE_EPSILON) {
+            return Constants.REEMBOLSO_SOLO_ANULACION;
+        }
+        return applyLiquidReversalOrRefund(request, netLiquidPaid);
+    }
+
+    private String resolveMetodoAcronimo(Long metodoPagoId, java.util.Map<Long, String> acronimoByMethodId) {
+        return acronimoByMethodId.computeIfAbsent(metodoPagoId, id ->
+                metodoPagoRepository.findById(id).map(MetodoPago::getAcronimo).orElse(""));
+    }
+
+    private void refundSaldoIfRegisteredClient(Long clienteId, Double monto) {
+        if (clienteId != null && !clienteId.equals(Constants.CONSUMIDOR_FINAL_ID)) {
+            clienteRepository.addSaldo(clienteId, monto);
+        }
+    }
+
+    private Double reverseSalePaymentsAndSumLiquid(
+            Long clienteId,
+            List<PagoVenta> pagosVentaActivos,
+            java.util.Map<Long, String> acronimoByMethodId) {
+        double liquidPaid = 0.0;
+        for (PagoVenta p : pagosVentaActivos) {
+            String acronimo = resolveMetodoAcronimo(p.getMetodoPagoId(), acronimoByMethodId);
+            if (SALDO_ACRONIMO.equalsIgnoreCase(acronimo)) {
+                refundSaldoIfRegisteredClient(clienteId, Math.abs(p.getMonto()));
+                ventaRepository.updatePagoAnulado(p.getId());
+            } else if (!isNonLiquidMethod(acronimo)) {
+                liquidPaid += p.getMonto();
+            }
+        }
+        return Double.valueOf(liquidPaid);
+    }
+
+    private Double reverseDebtPaymentsAndSumLiquid(
+            Long clienteId,
+            List<com.centralizesys.model.debt.PagoDeuda> pagosDeudaActivos,
+            java.util.Map<Long, String> acronimoByMethodId) {
+        double liquidPaid = 0.0;
+        for (com.centralizesys.model.debt.PagoDeuda pd : pagosDeudaActivos) {
+            String acronimo = resolveMetodoAcronimo(pd.getMetodoPagoId(), acronimoByMethodId);
+            if (SALDO_ACRONIMO.equalsIgnoreCase(acronimo)) {
+                refundSaldoIfRegisteredClient(clienteId, Math.abs(pd.getMonto()));
+                deudoresRepository.updatePagoAnulado(pd.getId());
+            } else if (!isNonLiquidMethod(acronimo)) {
+                liquidPaid += pd.getMonto();
+            }
+        }
+        return Double.valueOf(liquidPaid);
+    }
+
+    private String applyLiquidReversalOrRefund(CancellationReversalRequest request, Double netLiquidPaid) {
+        String tipoReembolso = request.tipoReembolso();
+        if (!Constants.REEMBOLSO_EFECTIVO.equals(tipoReembolso) && !Constants.REEMBOLSO_SALDO.equals(tipoReembolso)) {
+            throw new BusinessRuleException(Constants.ERR_REVERSAL_CHOICE_REQUIRED);
+        }
+
+        Long clienteId = request.target().clienteId();
+        if (Constants.REEMBOLSO_SALDO.equals(tipoReembolso)) {
+            if (clienteId == null || clienteId.equals(Constants.CONSUMIDOR_FINAL_ID)) {
+                throw new BusinessRuleException(Constants.ERR_REVERSAL_SALDO_REQUIRES_CLIENT);
+            }
+            clienteRepository.addSaldo(clienteId, netLiquidPaid);
+            return Constants.REEMBOLSO_SALDO;
+        }
+
+        MetodoPago efectivo = metodoPagoRepository.findByAcronimo(Constants.ACRONIMO_EFECTIVO)
+                .orElseThrow(() -> new BusinessRuleException("Método de pago 'Efectivo' no encontrado en el sistema."));
+        ventaRepository.saveNegativoPago(
+                request.target().ventaId(),
+                efectivo.getId(),
+                netLiquidPaid,
+                request.usuarioId(),
+                request.target().isPendingDeposit());
+        return Constants.REEMBOLSO_EFECTIVO;
+    }
+
+    private Double computeLiquidPaid(
+            List<PagoVenta> pagosVenta,
+            List<com.centralizesys.model.debt.PagoDeuda> pagosDeuda,
+            java.util.Map<Long, String> acronimoCache) {
+        double sum = 0.0;
+        if (pagosVenta != null) {
+            for (PagoVenta p : pagosVenta) {
+                String acr = acronimoCache.computeIfAbsent(p.getMetodoPagoId(),
+                        id -> metodoPagoRepository.findById(id).map(MetodoPago::getAcronimo).orElse(""));
+                if (!isNonLiquidMethod(acr)) sum += p.getMonto();
+            }
+        }
+        if (pagosDeuda != null) {
+            for (com.centralizesys.model.debt.PagoDeuda pd : pagosDeuda) {
+                String acr = acronimoCache.computeIfAbsent(pd.getMetodoPagoId(),
+                        id -> metodoPagoRepository.findById(id).map(MetodoPago::getAcronimo).orElse(""));
+                if (!isNonLiquidMethod(acr)) sum += pd.getMonto();
+            }
+        }
+        return Double.valueOf(sum);
+    }
+
+    private void restoreReservedStockForSale(Long ventaId) {
         List<DetalleVenta> detalles = ventaRepository.findDetallesByVentaId(ventaId);
-        if (!detalles.isEmpty()) {
-            List<com.centralizesys.model.product.Location> allLocations = stockRepository.findAllLocations();
-            if (allLocations.isEmpty()) throw new BusinessRuleException("No hay ubicaciones configuradas para retornar el stock.");
-            Long primaryLocationId = allLocations.getFirst().getId();
-            for (DetalleVenta detalle : detalles) {
-                Long yaDevuelta = devolucionesRepository.sumCantidadDevueltaByDetalleId(detalle.getId());
-                Long netToReturn = detalle.getCantidad() - yaDevuelta;
-                if (netToReturn > 0) {
-                    stockRepository.addStock(detalle.getProductoId(), primaryLocationId, netToReturn);
-                }
+        if (detalles.isEmpty()) return;
+        Long primaryLocId = fetchFirstSystemLocationId();
+        for (DetalleVenta d : detalles) {
+            stockRepository.addStock(d.getProductoId(), primaryLocId, d.getCantidad());
+        }
+    }
+
+    private void restoreUnreturnedStockForActiveSale(Long ventaId) {
+        List<DetalleVenta> detalles = ventaRepository.findDetallesByVentaId(ventaId);
+        if (detalles.isEmpty()) return;
+        Long primaryLocationId = fetchFirstSystemLocationId();
+        for (DetalleVenta detalle : detalles) {
+            Long yaDevuelta = devolucionesRepository.sumCantidadDevueltaByDetalleId(detalle.getId());
+            long netToReturn = detalle.getCantidad() - (yaDevuelta != null ? yaDevuelta : 0L);
+            if (netToReturn > 0) {
+                stockRepository.addStock(detalle.getProductoId(), primaryLocationId, netToReturn);
             }
         }
-
-        deudoresRepository.findByVentaId(ventaId).ifPresent(deuda ->
-                deudoresRepository.updateMontoAndEstado(deuda.getId(), deuda.getMontoDeuda(), ANULADA)
-        );
-
-        alertaChequeRepository.updateEstadoByVentaId(ventaId, ANULADA);
-
-        // Vector 10: Refund 'Saldo a Favor' for historic annulments
-        if (venta.getClienteId() != null) {
-            List<PagoVenta> pagos = ventaRepository.findPagosActivosByVentaId(ventaId);
-            for (PagoVenta pago : pagos) {
-                metodoPagoRepository.findById(pago.getMetodoPagoId())
-                        .filter(mp -> SALDO_ACRONIMO.equals(mp.getAcronimo()))
-                        .ifPresent(mp -> clienteRepository.addSaldo(venta.getClienteId(), pago.getMonto()));
-            }
-        }
-
-        Long currentUserId = com.centralizesys.security.SecurityUtils.getAuthenticatedUserId();
-        auditoriaService.registrarAccion(currentUserId, "ANULAR_VENTA", "Se anuló la venta ID " + ventaId + " y se retornó el stock a la ubicación principal.");
     }
 
     // =========================================================================
@@ -1372,10 +1683,15 @@ public class VentaService {
 
         Venta venta = validateSaleForReturn(ventaId, request);
 
-        String tipoReembolso = request.getTipoReembolso() == null || request.getTipoReembolso().isBlank() ? "SALDO" : request.getTipoReembolso();
+        String tipoReembolso = request.getTipoReembolso() == null || request.getTipoReembolso().isBlank() ? Constants.REEMBOLSO_SALDO : request.getTipoReembolso();
+        if (Constants.REEMBOLSO_EFECTIVO.equals(tipoReembolso)
+                && SecurityUtils.isCurrentUserEmpleado()
+                && (venta.getFecha() == null || venta.getFecha().toLocalDate().isBefore(Constants.todayArt()))) {
+            throw new BusinessRuleException(Constants.ERR_SUPERVISOR_REQUIRED_PRIOR_CASH_REFUND);
+        }
         java.util.Optional<com.centralizesys.model.debt.DeudaResponse> deudaOpt = validateDebtForRefund(ventaId, tipoReembolso);
 
-        double totalReembolso = processReturnedItems(ventaId, request, usuarioId);
+        double totalReembolso = processReturnedItems(ventaId, request, tipoReembolso, usuarioId);
 
         applyRefund(ventaId, venta, deudaOpt, totalReembolso, tipoReembolso, usuarioId);
 
@@ -1384,8 +1700,8 @@ public class VentaService {
     }
 
     private Venta validateSaleForReturn(Long ventaId, DevolucionRequest request) {
-        Venta venta = ventaRepository.findById(ventaId).orElseThrow(() -> new ResourceNotFoundException("Venta", ventaId));
-        if (!ACTIVA.equals(venta.getEstado()) && !"DEVUELTA_PARCIAL".equals(venta.getEstado())) {
+        Venta venta = ventaRepository.findById(ventaId).orElseThrow(() -> new ResourceNotFoundException(ENTITY_VENTA, ventaId));
+        if (!ACTIVA.equals(venta.getEstado()) && !Constants.ESTADO_DEVUELTA_PARCIAL.equals(venta.getEstado())) {
             throw new BusinessRuleException("Solo se pueden registrar devoluciones en ventas con estado ACTIVA o DEVUELTA_PARCIAL.");
         }
         if (request.getItems() == null || request.getItems().isEmpty()) {
@@ -1396,14 +1712,20 @@ public class VentaService {
 
     private java.util.Optional<com.centralizesys.model.debt.DeudaResponse> validateDebtForRefund(Long ventaId, String tipoReembolso) {
         java.util.Optional<com.centralizesys.model.debt.DeudaResponse> deudaOpt = deudoresRepository.findByVentaId(ventaId)
-                .filter(d -> "PENDIENTE".equals(d.getEstado()) || "PARCIAL".equals(d.getEstado()));
-        if (deudaOpt.isPresent() && "EFECTIVO".equals(tipoReembolso)) {
+                .filter(d -> PENDIENTE.equals(d.getEstado()) || "PARCIAL".equals(d.getEstado()));
+        if (deudaOpt.isPresent() && Constants.REEMBOLSO_EFECTIVO.equals(tipoReembolso)) {
             throw new BusinessRuleException("No se puede hacer una devolución en efectivo cuando la venta tiene una deuda activa. Use 'Saldo a Favor'.");
+        }
+        // TODO(EPIC): carry forward pending-cheque EFECTIVO guard into EPIC validateDebtForRefund (missing in EPIC L2416)
+        boolean hasPendingCheque = alertaChequeRepository.findByVentaId(ventaId).stream()
+                .anyMatch(c -> PENDIENTE.equals(c.getEstado()));
+        if (hasPendingCheque && Constants.REEMBOLSO_EFECTIVO.equals(tipoReembolso)) {
+            throw new BusinessRuleException("No se puede emitir una devolución en efectivo mientras la venta tenga cheques pendientes de cobro. Use 'Saldo a Favor' o cobre/anule el cheque primero.");
         }
         return deudaOpt;
     }
 
-    private double processReturnedItems(Long ventaId, DevolucionRequest request, Long usuarioId) {
+    private double processReturnedItems(Long ventaId, DevolucionRequest request, String tipoReembolso, Long usuarioId) {
         double totalReembolso = 0.0;
         List<com.centralizesys.model.product.Location> allLocations = stockRepository.findAllLocations();
         if (allLocations.isEmpty()) throw new BusinessRuleException("No hay ubicaciones configuradas para retornar el stock.");
@@ -1419,12 +1741,12 @@ public class VentaService {
         sortedItems.sort(java.util.Comparator.comparing(DevolucionRequest.DevolucionItemRequest::getDetalleVentaId));
 
         for (DevolucionRequest.DevolucionItemRequest item : sortedItems) {
-            totalReembolso += validateAndProcessSingleReturnedItem(ventaId, item, primaryLocationId, discountProportion, request, usuarioId);
+            totalReembolso += validateAndProcessSingleReturnedItem(ventaId, item, primaryLocationId, discountProportion, request, tipoReembolso, usuarioId);
         }
         return Math.round(totalReembolso * 100.0) / 100.0;
     }
 
-    private double validateAndProcessSingleReturnedItem(Long ventaId, DevolucionRequest.DevolucionItemRequest item, Long primaryLocationId, double discountProportion, DevolucionRequest request, Long usuarioId) {
+    private double validateAndProcessSingleReturnedItem(Long ventaId, DevolucionRequest.DevolucionItemRequest item, Long primaryLocationId, double discountProportion, DevolucionRequest request, String tipoReembolso, Long usuarioId) {
         // VULNERABILITY FIX (Vector 8): Use pessimistic locking (FOR UPDATE) to prevent concurrent
         // threads from reading the same `yaDevuelta` amount simultaneously.
         DetalleVenta detalle = ventaRepository.findDetalleByIdForUpdate(item.getDetalleVentaId())
@@ -1446,7 +1768,7 @@ public class VentaService {
 
         String obs = request.getObservaciones();
         if (obs != null && obs.length() > 255) obs = obs.substring(0, 255);
-        devolucionesRepository.save(ventaId, item.getDetalleVentaId(), item.getCantidadDevuelta(), montoItemNeto, request.getTipoReembolso() != null ? request.getTipoReembolso() : "SALDO", obs, usuarioId);
+        devolucionesRepository.save(ventaId, item.getDetalleVentaId(), item.getCantidadDevuelta(), montoItemNeto, tipoReembolso, obs, usuarioId);
         stockRepository.addStock(detalle.getProductoId(), primaryLocationId, item.getCantidadDevuelta());
 
         return montoItemNeto;
@@ -1463,20 +1785,22 @@ public class VentaService {
             int rowsAffected = deudoresRepository.deductDeudaAtomic(deuda.getId(), appliedToDebt, deuda.getMontoOriginal());
             if (rowsAffected == 0) throw new BusinessRuleException("Error de concurrencia al actualizar la deuda. Posible intento de deducción excesivo.");
 
-            MetodoPago efectivoDummy = metodoPagoRepository.findByAcronimo("E")
-                    .orElseThrow(() -> new BusinessRuleException("Método EFECTIVO (E) no configurado."));
-            Long metodoId = efectivoDummy.getId();
+            // TODO(EPIC): integrate VULN-10 lockDeudaForReversal
+            MetodoPago devolucionMethod = metodoPagoRepository.findByAcronimo(Constants.ACRONIMO_DEVOLUCION)
+                    .orElseThrow(() -> new BusinessRuleException("Método interno 'DEVOLUCION' no configurado."));
+            Long metodoId = devolucionMethod.getId();
             deudoresRepository.insertarPagoDeuda(deuda.getId(), metodoId, appliedToDebt, "Abonado automáticamente por devolución de productos", usuarioId);
 
             remainingReembolso = Math.round((remainingReembolso - appliedToDebt) * 100.0) / 100.0;
         }
 
         if (remainingReembolso > 0.0) {
-            if ("SALDO".equals(tipoReembolso)) {
+            if (Constants.REEMBOLSO_SALDO.equals(tipoReembolso)) {
                 if (venta.getClienteId() == null) throw new BusinessRuleException("No se puede reembolsar a Saldo a Favor porque la venta no tiene un cliente asociado.");
                 clienteRepository.addSaldo(venta.getClienteId(), remainingReembolso);
-            } else if ("EFECTIVO".equals(tipoReembolso)) {
-                MetodoPago efectivo = metodoPagoRepository.findByAcronimo("E").orElseThrow(() -> new BusinessRuleException("Método de pago 'Efectivo' no encontrado en el sistema."));
+            } else if (Constants.REEMBOLSO_EFECTIVO.equals(tipoReembolso)) {
+                MetodoPago efectivo = metodoPagoRepository.findByAcronimo(Constants.ACRONIMO_EFECTIVO)
+                        .orElseThrow(() -> new BusinessRuleException("Método de pago 'Efectivo' no encontrado en el sistema."));
                 ventaRepository.saveNegativoPago(ventaId, efectivo.getId(), remainingReembolso, usuarioId);
             } else {
                 throw new BusinessRuleException("Tipo de reembolso no válido: " + tipoReembolso);
@@ -1497,12 +1821,12 @@ public class VentaService {
         }
 
         if (allReturned) {
-            int rows = ventaRepository.updateEstadoSafeReturn(ventaId, ANULADA);
+            int rows = ventaRepository.updateEstadoSafeReturn(ventaId, DEVUELTA_TOTAL);
             if (rows == 0) throw new BusinessRuleException("La venta fue modificada concurrentemente o ya no se encuentra activa.");
-            alertaChequeRepository.updateEstadoByVentaId(ventaId, ANULADA);
-            auditoriaService.registrarAccion(usuarioId, "ANULAR_VENTA", "Venta " + ventaId + " anulada por devolución total.");
+            alertaChequeRepository.cancelarChequesPendientesByVentaId(ventaId);
+            auditoriaService.registrarAccion(usuarioId, "DEVOLUCION_TOTAL", "Venta " + ventaId + " marcada como " + DEVUELTA_TOTAL + " por devolución del 100%.");
         } else {
-            int rows = ventaRepository.updateEstadoSafeReturn(ventaId, "DEVUELTA_PARCIAL");
+            int rows = ventaRepository.updateEstadoSafeReturn(ventaId, Constants.ESTADO_DEVUELTA_PARCIAL);
             if (rows == 0) throw new BusinessRuleException("La venta fue modificada concurrentemente o ya no se encuentra activa.");
             auditoriaService.registrarAccion(usuarioId, "DEVOLUCION_PARCIAL", "Devolución parcial registrada en venta " + ventaId);
         }
